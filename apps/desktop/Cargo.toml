@@ -1,0 +1,8 @@
+[package]
+name = "capturetool"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+capture-core.workspace = true
+capture-platform.workspace = true

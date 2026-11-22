@@ -1,0 +1,7 @@
+[package]
+name = "capture-overlay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+capture-core.workspace = true

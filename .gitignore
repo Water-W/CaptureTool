@@ -1,0 +1,17 @@
+/target/
+**/*.rs.bk
+*.pdb
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+.gradle/
+.kotlin/
+**/build/
+.cxx/
+.externalNativeBuild/
+local.properties
+*.apk
+*.aab
+.codex_*

@@ -1,0 +1,41 @@
+#![forbid(unsafe_code)]
+
+mod image;
+mod rect;
+
+pub use image::{CapturedImage, ColorSpace, PixelFormat, PngEncodeMode};
+pub use rect::Rect;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub enum Error {
+    InvalidImage(&'static str),
+    CropOutOfBounds,
+    Png(png::EncodingError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidImage(reason) => write!(f, "invalid image: {reason}"),
+            Self::CropOutOfBounds => f.write_str("crop must be non-empty and inside the image"),
+            Self::Png(error) => write!(f, "PNG encoding failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Png(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<png::EncodingError> for Error {
+    fn from(error: png::EncodingError) -> Self {
+        Self::Png(error)
+    }
+}

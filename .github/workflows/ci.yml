@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --workspace
+      - run: cargo test --workspace
+
+  android-ndk:
+    name: Android NDK placeholder
+    runs-on: ubuntu-latest
+    steps:
+      - name: Track capture-ffi cross-build
+        run: echo "Phase 4 will build capture-ffi for aarch64-linux-android with the Android NDK."

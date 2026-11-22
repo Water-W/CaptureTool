@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/capture-core",
+    "crates/capture-platform",
+    "crates/capture-overlay",
+    "crates/capture-ffi",
+    "apps/desktop",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+capture-core = { path = "crates/capture-core" }
+capture-platform = { path = "crates/capture-platform" }
