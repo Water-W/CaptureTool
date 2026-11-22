@@ -1,4 +1,4 @@
-use capture_core::{CapturedImage, Rect};
+use capture_core::{CapturedImage, ColorSpace, PixelFormat, Rect};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -141,4 +141,102 @@ impl ScreenCapturer {
 
 pub fn copy_image_to_clipboard(image: &CapturedImage, png_bytes: &[u8]) -> Result<()> {
     backend::copy_image_to_clipboard(image, png_bytes)
+}
+
+/// Crops a physical desktop rectangle. Areas between monitors are transparent.
+pub fn crop_virtual_region(captures: &[MonitorCapture], region: Rect) -> Result<CapturedImage> {
+    if region.is_empty() {
+        return Err(capture_core::Error::CropOutOfBounds.into());
+    }
+    let local = |rect: Rect, monitor: Rect| -> Result<Rect> {
+        Ok(Rect {
+            x: i32::try_from(rect.x.abs_diff(monitor.x))
+                .map_err(|_| capture_core::Error::CropOutOfBounds)?,
+            y: i32::try_from(rect.y.abs_diff(monitor.y))
+                .map_err(|_| capture_core::Error::CropOutOfBounds)?,
+            ..rect
+        })
+    };
+    if let Some(frame) = captures.iter()
+        .find(|frame| frame.monitor.rect.intersect(region) == Some(region))
+    {
+        return Ok(frame.image.crop(local(region, frame.monitor.rect)?)?);
+    }
+
+    let mut overlaps = captures.iter().filter_map(|frame| {
+        region.intersect(frame.monitor.rect).map(|rect| (frame, rect))
+    }).peekable();
+    if overlaps.peek().is_none() {
+        return Err(capture_core::Error::CropOutOfBounds.into());
+    }
+    let stride = (region.width as usize)
+        .checked_mul(4)
+        .ok_or(Error::Capture("crop row is too large"))?;
+    let len = stride.checked_mul(region.height as usize)
+        .ok_or(Error::Capture("crop is too large"))?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).map_err(|_| Error::Capture("crop is too large"))?;
+    pixels.resize(len, 0);
+    for (frame, rect) in overlaps {
+        let source = frame.image.crop(local(rect, frame.monitor.rect)?)?.to_rgba8_sdr()?;
+        let x = rect.x.abs_diff(region.x) as usize;
+        let y = rect.y.abs_diff(region.y) as usize;
+        for (row, bytes) in source.pixels.chunks_exact(source.stride).enumerate() {
+            let start = (y + row) * stride + x * 4;
+            pixels[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    Ok(CapturedImage {
+        width: region.width, height: region.height, stride,
+        format: PixelFormat::Rgba8, color_space: ColorSpace::Srgb,
+        icc_profile: None, sdr_white_level_nits: None, pixels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(rect: Rect, format: PixelFormat, color_space: ColorSpace, pixels: Vec<u8>) -> MonitorCapture {
+        MonitorCapture {
+            monitor: MonitorInfo {
+                id: String::new(), name: String::new(), rect, scale_factor: 1.0,
+                is_primary: false, sdr_white_level_nits: None, icc_profile: None,
+            },
+            image: CapturedImage {
+                width: rect.width, height: rect.height,
+                stride: rect.width as usize * format.bytes_per_pixel(),
+                format, color_space, icc_profile: Some(vec![1, 2, 3]),
+                sdr_white_level_nits: Some(203.0), pixels,
+            },
+            backend: CaptureBackendKind::DxgiDdaHdr,
+            capture_duration_us: 0,
+        }
+    }
+
+    #[test]
+    fn single_monitor_crop_preserves_fp16_bytes_and_metadata() {
+        let monitor = Rect::from_points((-2, -3), (0, -2));
+        let capture = frame(monitor, PixelFormat::Rgba16Float, ColorSpace::ScRgbLinear, (0..16).collect());
+        let image = crop_virtual_region(&[capture], Rect::from_points((-1, -3), (0, -2))).unwrap();
+        assert_eq!((image.width, image.height, image.stride), (1, 1, 8));
+        assert_eq!(image.pixels, (8..16).collect::<Vec<_>>());
+        assert_eq!(image.format, PixelFormat::Rgba16Float);
+        assert_eq!(image.color_space, ColorSpace::ScRgbLinear);
+        assert_eq!(image.sdr_white_level_nits, Some(203.0));
+        assert_eq!(image.icc_profile, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn cross_monitor_crop_composites_with_offsets_and_transparent_gaps() {
+        let left = frame(Rect::from_points((-2, -1), (0, 1)), PixelFormat::Bgra8, ColorSpace::Srgb,
+            vec![3, 2, 1, 0, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 0]);
+        let right = frame(Rect::from_points((0, 0), (2, 1)), PixelFormat::Rgba16Float, ColorSpace::ScRgbLinear, vec![0; 16]);
+        let image = crop_virtual_region(&[left, right], Rect::from_points((-1, -1), (1, 1))).unwrap();
+        assert_eq!((image.width, image.height, image.stride), (2, 2, 8));
+        assert_eq!(image.format, PixelFormat::Rgba8);
+        assert_eq!(image.color_space, ColorSpace::Srgb);
+        assert_eq!(image.icc_profile, None);
+        assert_eq!(image.pixels, [4, 5, 6, 255, 0, 0, 0, 0, 10, 11, 12, 255, 0, 0, 0, 255]);
+    }
 }

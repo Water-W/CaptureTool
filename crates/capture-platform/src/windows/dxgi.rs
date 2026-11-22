@@ -39,7 +39,7 @@ pub(super) fn prewarm() -> Result<HashMap<String, Output>> {
     for index in 0.. {
         let adapter = match unsafe { factory.EnumAdapters1(index) } {
             Ok(adapter) => adapter,
-            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND || unavailable(error.code()) => break,
             Err(error) => return Err(error.into()),
         };
         let entries = desktop_outputs(&adapter)?;
@@ -71,10 +71,14 @@ fn desktop_outputs(adapter: &IDXGIAdapter1) -> Result<Vec<(String, IDXGIOutput)>
     for index in 0.. {
         let output = match unsafe { adapter.EnumOutputs(index) } {
             Ok(output) => output,
-            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND || unavailable(error.code()) => break,
             Err(error) => return Err(error.into()),
         };
-        let desc = unsafe { output.GetDesc()? };
+        let desc = match unsafe { output.GetDesc() } {
+            Ok(desc) => desc,
+            Err(error) if unavailable(error.code()) => continue,
+            Err(error) => return Err(error.into()),
+        };
         if desc.AttachedToDesktop.as_bool() {
             attached.push((wide_string(&desc.DeviceName), output));
         }
@@ -164,7 +168,12 @@ impl Session {
             output
                 .cast::<IDXGIOutput5>()
                 .and_then(|output| output.DuplicateOutput1(device, 0, &formats))
-                .or_else(|_| output.cast::<IDXGIOutput1>()?.DuplicateOutput(device))?
+                .or_else(|error| {
+                    if matches!(error.code(), E_ACCESSDENIED | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+                        return Err(error);
+                    }
+                    output.cast::<IDXGIOutput1>()?.DuplicateOutput(device)
+                })?
         };
         let rotation = Rotation::from_dxgi(unsafe { duplication.GetDesc() }.Rotation)?;
         Ok(Self {

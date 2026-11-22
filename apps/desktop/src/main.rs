@@ -9,7 +9,12 @@ use std::time::Instant;
 use capture_core::PngEncodeMode;
 use capture_platform::{MonitorCapture, MonitorInfo, ScreenCapturer};
 
-const USAGE: &str = "Usage: capturetool [--info | --dump <output.png> [--monitor <index>] | --all <dir> | --copy]";
+#[cfg(windows)]
+mod capture_now;
+#[cfg(windows)]
+mod tray_windows;
+
+const USAGE: &str = "Usage: capturetool [--info | --dump <output.png> [--monitor <index>] | --all <dir> | --copy | --capture-now]";
 
 enum Command {
     Default,
@@ -18,6 +23,7 @@ enum Command {
     Dump { path: PathBuf, monitor: Option<usize> },
     All(PathBuf),
     Copy,
+    CaptureNow,
 }
 
 fn parse(args: &[OsString]) -> Result<Command, String> {
@@ -26,6 +32,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         [flag] if flag == "--help" || flag == "-h" => Ok(Command::Help),
         [flag] if flag == "--info" => Ok(Command::Info),
         [flag] if flag == "--copy" => Ok(Command::Copy),
+        [flag] if flag == "--capture-now" => Ok(Command::CaptureNow),
         [flag, path] if flag == "--all" => Ok(Command::All(PathBuf::from(path))),
         [flag, path] if flag == "--dump" => Ok(Command::Dump {
             path: PathBuf::from(path),
@@ -62,11 +69,8 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
-        Command::Default => {
-            println!("CaptureTool Stage 1. Stage 2 will add the tray, global hotkey, and overlay.");
-            println!("{USAGE}");
-            return Ok(());
-        }
+        Command::Default => return run_resident(),
+        Command::CaptureNow => return run_capture_now(),
         Command::Help => {
             println!("{USAGE}");
             return Ok(());
@@ -117,7 +121,7 @@ fn run(command: Command) -> Result<(), Box<dyn Error>> {
             print_capture(&capture, encode_ms, png.len());
             println!("Copied PNG and DIBV5 to the clipboard.");
         }
-        Command::Help | Command::Default => unreachable!(),
+        Command::Help | Command::Default | Command::CaptureNow => unreachable!(),
     }
     Ok(())
 }
@@ -169,4 +173,28 @@ fn print_capture(capture: &MonitorCapture, encode_ms: f64, png_bytes: usize) {
         capture.image.icc_profile.as_ref().map_or(0, Vec::len),
         png_bytes,
     );
+}
+
+#[cfg(windows)]
+fn run_resident() -> Result<(), Box<dyn Error>> {
+    capture_platform::enable_high_dpi_awareness()?;
+    tray_windows::run(ScreenCapturer::new()?)
+}
+
+#[cfg(not(windows))]
+fn run_resident() -> Result<(), Box<dyn Error>> {
+    println!("The CaptureTool tray and global hotkey are available on Windows.");
+    println!("{USAGE}");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_capture_now() -> Result<(), Box<dyn Error>> {
+    capture_platform::enable_high_dpi_awareness()?;
+    capture_now::run(&mut ScreenCapturer::new()?)
+}
+
+#[cfg(not(windows))]
+fn run_capture_now() -> Result<(), Box<dyn Error>> {
+    Err(capture_overlay::OverlayError::UnsupportedPlatform.into())
 }

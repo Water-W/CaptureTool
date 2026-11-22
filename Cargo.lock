@@ -33,6 +33,8 @@ name = "capture-overlay"
 version = "0.1.0"
 dependencies = [
  "capture-core",
+ "capture-platform",
+ "windows",
 ]
 
 [[package]]
@@ -48,7 +50,9 @@ name = "capturetool"
 version = "0.1.0"
 dependencies = [
  "capture-core",
+ "capture-overlay",
  "capture-platform",
+ "windows",
 ]
 
 [[package]]
