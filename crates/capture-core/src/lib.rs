@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod annotate;
 mod image;
 mod rect;
 
+pub use annotate::{
+    apply_annotation, apply_annotations, arrow_geometry, Annotation, Color,
+};
 pub use image::{CapturedImage, ColorSpace, PixelFormat, PngEncodeMode};
 pub use rect::Rect;
 

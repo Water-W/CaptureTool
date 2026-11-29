@@ -1,4 +1,6 @@
-use capture_core::Rect;
+use std::path::PathBuf;
+
+use capture_core::{Annotation, CapturedImage, Rect};
 use capture_platform::{MonitorCapture, WindowInfo};
 
 #[cfg(any(windows, test))]
@@ -12,11 +14,16 @@ mod windows;
 pub enum OverlayAction {
     CopyToClipboard,
     SaveAndCopy,
+    PinToScreen,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOutcome {
-    Confirmed { region: Rect, action: OverlayAction },
+    Confirmed {
+        region: Rect,
+        action: OverlayAction,
+        annotations: Vec<Annotation>,
+    },
     Cancelled,
 }
 
@@ -31,6 +38,8 @@ pub enum OverlayError {
     UnsupportedPlatform,
     InvalidCapture(&'static str),
     Image(capture_core::Error),
+    Platform(capture_platform::Error),
+    Io(std::io::Error),
     #[cfg(windows)]
     Windows(::windows::core::Error),
 }
@@ -41,6 +50,8 @@ impl std::fmt::Display for OverlayError {
             Self::UnsupportedPlatform => f.write_str("the capture overlay requires Windows"),
             Self::InvalidCapture(reason) => f.write_str(reason),
             Self::Image(error) => write!(f, "{error}"),
+            Self::Platform(error) => write!(f, "{error}"),
+            Self::Io(error) => write!(f, "{error}"),
             #[cfg(windows)]
             Self::Windows(error) => write!(f, "{error}"),
         }
@@ -51,6 +62,8 @@ impl std::error::Error for OverlayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Image(error) => Some(error),
+            Self::Platform(error) => Some(error),
+            Self::Io(error) => Some(error),
             #[cfg(windows)]
             Self::Windows(error) => Some(error),
             _ => None,
@@ -61,6 +74,18 @@ impl std::error::Error for OverlayError {
 impl From<capture_core::Error> for OverlayError {
     fn from(error: capture_core::Error) -> Self {
         Self::Image(error)
+    }
+}
+
+impl From<capture_platform::Error> for OverlayError {
+    fn from(error: capture_platform::Error) -> Self {
+        Self::Platform(error)
+    }
+}
+
+impl From<std::io::Error> for OverlayError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
@@ -78,4 +103,44 @@ pub fn run_overlay(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, Overl
     use self::unsupported as backend;
 
     backend::run(request)
+}
+
+/// Bakes annotations into an RGBA8 cropped image in exact Z-order, using native
+/// DirectWrite typography on Windows for text annotations.
+pub fn bake_annotations(
+    image: &mut CapturedImage,
+    region: Rect,
+    annotations: &[Annotation],
+) -> Result<(), OverlayError> {
+    if annotations.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        self::windows::bake_annotations(image, region, annotations)
+    }
+    #[cfg(not(windows))]
+    {
+        capture_core::apply_annotations(image, region, annotations)?;
+        Ok(())
+    }
+}
+
+/// Opens a borderless, always-on-top floating Pin-to-Screen window for the
+/// given RGBA8 image at `origin` (physical virtual-desktop coordinates).
+/// Blocks until the pinned window is closed.
+pub fn run_pin_window(
+    image: CapturedImage,
+    origin: (i32, i32),
+    save_dir: Option<PathBuf>,
+) -> Result<(), OverlayError> {
+    #[cfg(windows)]
+    {
+        self::windows::run_pin_window(image, origin, save_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (image, origin, save_dir);
+        Err(OverlayError::UnsupportedPlatform)
+    }
 }

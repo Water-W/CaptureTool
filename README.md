@@ -1,25 +1,57 @@
 # CaptureTool
 
-**CaptureTool** 鏄竴娆句娇鐢?Rust 缂栧啓鐨勮法骞冲彴锛圵indows / macOS / Android锛夊睆骞曟埅鍥惧伐鍏凤紝鏍稿績杩芥眰 **鍘熺敓鐢昏川**锛堢墿鐞嗗儚绱?1:1銆丠DR/骞胯壊鍩熻壊褰╀繚鐪熴€佹棤鎹熷鍑猴級涓?**鍙嶅簲杩呴€?*锛堝父椹绘瀬杞汇€佺儹閿寮€銆丟PU 闆舵嫹璐濋瑙堬級銆?
-CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture utility engineered for **native pixel-exact image quality** (HiDPI 1:1, HDR/ICC color fidelity, lossless PNG/clipboard) and **instant responsiveness** (lightweight resident tray, zero-copy GPU overlay).
+**CaptureTool** 是一款使用 Rust 编写的跨平台（Windows / macOS / Android）屏幕截图工具，核心追求 **原生画质**（物理像素 1:1、HDR/广色域色彩保真、无损导出）与 **反应迅速**（常驻极轻、热键秒开、GPU 原生渲染）。
 
-## Workspace Architecture / 宸ヤ綔鍖虹粨鏋?
-- `crates/capture-core`: 绾?Rust 璺ㄥ钩鍙版牳蹇冿紙鐗╃悊鍍忕礌鍑犱綍銆佽鍓€丠DR scRGB FP16 鈫?SDR Filmic Tone Mapping銆侀珮閫熸棤鎹?PNG + `iCCP`/`sRGB` 缂栫爜銆乣CF_DIBV5` 缂栫爜锛夈€?- `crates/capture-platform`: 骞冲彴鍘熺敓閲囬泦涓庣郴缁熻兘鍔涙娊璞°€俉indows 绔敮鎸?PerMonitorV2 DPI銆佸 GPU DXGI Desktop Duplication锛圚DR FP16 & SDR锛夈€佹樉绀哄櫒 ICC 涓?SDR 鐧界偣璇诲彇銆丏WM 鐪熷疄绐楀彛杈圭晫鏋氫妇銆佸弻鏍煎紡锛坄PNG` + `CF_DIBV5`锛夋棤鎹熷壀璐存澘銆俶acOS / 鍏朵粬骞冲彴宸查鐣欑紪璇戞帴鍙ｃ€?- `crates/capture-overlay`: 澶氬睆 HiDPI 鍘熺敓 GPU 閫夊尯閬僵銆佺獥鍙ｈ竟鐣岃嚜鍔ㄥ惛闄勩€佹斁澶ч暅鍙栬壊涓庡疄鏃跺昂瀵?HUD銆?- `crates/capture-ffi`: 闈㈠悜 Android锛圞otlin + UniFFI锛夌殑 FFI 瀵煎嚭杈圭晫銆?- `apps/desktop`: 妗岄潰绔富绋嬪簭锛堝父椹荤郴缁熸墭鐩樸€佸叏灞€鐑敭銆佷互鍙?`--info` / `--dump` / `--copy` / `--capture-now` CLI 妯″紡锛夈€?
-## Build & Run / 鏋勫缓涓庤繍琛?
-闇€瑕佸畨瑁呯ǔ瀹氱増 Rust锛圵indows 闇€ MSVC 宸ュ叿閾句笌 Windows SDK锛夛細
+CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture utility engineered for **native pixel-exact image quality** (HiDPI 1:1, HDR/ICC color fidelity, lossless PNG/clipboard) and **instant responsiveness** (lightweight resident tray, native GPU overlay).
+
+## Workspace Architecture / 工作区结构
+
+- `crates/capture-core`: 纯 Rust 跨平台核心（物理像素几何、裁剪、标注模型与光栅化、HDR scRGB FP16 → SDR Filmic Tone Mapping、高速无损 PNG + `iCCP`/`sRGB` 编码、`CF_DIBV5` 编码）。
+- `crates/capture-platform`: 平台原生采集与系统能力抽象。Windows 端支持 PerMonitorV2 DPI、多 GPU DXGI Desktop Duplication（HDR FP16 & SDR）、显示器 ICC 与 SDR 白点读取、DWM 真实窗口边界枚举、双格式（`PNG` + `CF_DIBV5`）无损剪贴板；macOS / 其他平台已预留编译接口。
+- `crates/capture-overlay`: 多屏 HiDPI 原生 Direct2D GPU 选区遮罩、窗口边界自动吸附、放大镜取色与实时尺寸 HUD、交互式标注工具（矩形/箭头/画笔/马赛克/文字 + 撤销重做 + DirectWrite 原生文字烘焙）、悬浮贴图置顶（Pin to Screen）。
+- `crates/capture-ffi`: 面向 Android（Kotlin + UniFFI）的 FFI 导出边界。
+- `apps/desktop`: 桌面端主程序（常驻系统托盘、全局热键、以及 `--info` / `--dump` / `--all` / `--copy` / `--capture-now` CLI 模式）。
+
+## Overlay & Pin Shortcuts / 标注与贴图快捷键
+
+选区确认前（Overlay）：
+- `1` / `R`：矩形标注（Rect）
+- `2` / `A`：箭头标注（Arrow）
+- `3` / `B`：画笔标注（Brush）
+- `4` / `M`：马赛克打码（Mosaic）
+- `5` / `T`：文字标注（Text，支持中文输入法、`Shift+Enter` 换行、`Enter` 提交）
+- `Ctrl+Z` / `Ctrl+Y`（或 `Ctrl+Shift+Z`）：撤销 / 重做
+- `P`：贴图置顶（Pin to Screen）
+- `Enter` / `Ctrl+C` / 双击选区：复制无损图到剪贴板
+- `Ctrl+S`：保存 PNG 到 `Pictures\CaptureTool` 并复制
+- `Esc` / 右键：逐步退出文字输入 → 退出工具 → 清除选区 → 取消截图
+
+悬浮贴图窗口（Pin to Screen）：
+- 左键拖动：跨屏移动贴图
+- 滚轮：平滑缩放（20%–500%，靠近 100% 自动吸附 1:1 原尺寸）
+- `Ctrl` + 滚轮：调节窗口透明度（20%–100%）
+- 双击 / `Ctrl+C`：复制贴图到剪贴板；`Ctrl+S`：保存 PNG
+- 右键：快捷菜单（复制 / 保存 / 重置 100% 尺寸 / 重置透明度 / 关闭）；`Esc`：关闭贴图
+
+## Build & Run / 构建与运行
+
+需要安装稳定版 Rust（Windows 需 MSVC 工具链与 Windows SDK）：
 
 ```sh
 cargo build --release --workspace
 cargo test --workspace
 
-# 鍚姩甯搁┗鎵樼洏涓庡叏灞€鐑敭锛堥粯璁?Ctrl+Shift+A 瑙﹀彂鎴浘锛?cargo run --release -p capturetool
+# 启动常驻托盘与全局热键（默认 Ctrl+Shift+A 触发截图）
+cargo run --release -p capturetool
 
-# 绔嬪嵆鍛煎嚭浜や簰寮忔埅鍥鹃伄缃?cargo run --release -p capturetool -- --capture-now
+# 立即呼出交互式截图遮罩
+cargo run --release -p capturetool -- --capture-now
 
-# CLI 鎺㈤拡涓庢棤鎹熸姄灞忔祴璇?cargo run --release -p capturetool -- --info
+# CLI 探针与无损抓屏测试
+cargo run --release -p capturetool -- --info
 cargo run --release -p capturetool -- --dump screenshot.png
 cargo run --release -p capturetool -- --all screenshots
 cargo run --release -p capturetool -- --copy
 ```
 
-璇︾粏鏋舵瀯涓庤法骞冲彴婕旇繘璺嚎瑙?[docs/architecture.md](docs/architecture.md)銆?
+详细架构与跨平台演进路线见 [docs/architecture.md](docs/architecture.md)。

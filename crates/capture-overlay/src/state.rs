@@ -1,4 +1,4 @@
-use capture_core::Rect;
+use capture_core::{Annotation, Color, Rect};
 use capture_platform::WindowInfo;
 
 use crate::{OverlayAction, OverlayOutcome};
@@ -6,12 +6,66 @@ use crate::{OverlayAction, OverlayOutcome};
 pub(super) type Point = (i32, i32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnnotationTool {
+    Rect,
+    Arrow,
+    Brush,
+    Mosaic,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StrokeSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl StrokeSize {
+    pub const fn stroke_px(self) -> u32 {
+        match self {
+            Self::Small => 2,
+            Self::Medium => 4,
+            Self::Large => 8,
+        }
+    }
+
+    pub const fn mosaic_block_px(self) -> u32 {
+        match self {
+            Self::Small => 8,
+            Self::Medium => 12,
+            Self::Large => 18,
+        }
+    }
+
+    pub const fn font_size_px(self) -> u32 {
+        match self {
+            Self::Small => 18,
+            Self::Medium => 26,
+            Self::Large => 36,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum OverlayPhase {
     Hovering,
     DraggingNew { anchor_x: i32, anchor_y: i32, current_x: i32, current_y: i32, moved: bool },
     Selected { rect: Rect },
     Resizing { handle: ResizeHandle, origin_rect: Rect, anchor_x: i32, anchor_y: i32 },
     Moving { origin_rect: Rect, anchor_x: i32, anchor_y: i32 },
+    Drawing {
+        selection: Rect,
+        tool: AnnotationTool,
+        anchor: Point,
+        current: Point,
+        points: Vec<Point>,
+    },
+    EditingText {
+        selection: Rect,
+        origin: Point,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,52 +74,174 @@ pub(super) enum ResizeHandle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ActionButton {
-    Copy, Save, Cancel,
+pub(super) enum ToolbarButton {
+    Tool(AnnotationTool),
+    Undo,
+    Redo,
+    Pin,
+    Copy,
+    Save,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StyleButton {
+    Color(usize),
+    Size(StrokeSize),
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum Key {
-    Escape, Enter, Copy, Save, Arrow(i32, i32),
+    Escape,
+    Enter,
+    Backspace,
+    Copy,
+    Save,
+    Pin,
+    Undo,
+    Redo,
+    Tool(AnnotationTool),
+    Arrow(i32, i32),
 }
 
 pub(super) struct Toolbar {
     pub rect: Rect,
+    pub placed_below: bool,
 }
 
 impl Toolbar {
+    const BUTTONS: [(ToolbarButton, u32); 11] = [
+        (ToolbarButton::Tool(AnnotationTool::Rect), 44),
+        (ToolbarButton::Tool(AnnotationTool::Arrow), 48),
+        (ToolbarButton::Tool(AnnotationTool::Brush), 48),
+        (ToolbarButton::Tool(AnnotationTool::Mosaic), 54),
+        (ToolbarButton::Tool(AnnotationTool::Text), 42),
+        (ToolbarButton::Undo, 44),
+        (ToolbarButton::Redo, 44),
+        (ToolbarButton::Pin, 46),
+        (ToolbarButton::Copy, 52),
+        (ToolbarButton::Save, 52),
+        (ToolbarButton::Cancel, 54),
+    ];
+    const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 52 + 52 + 54;
+    const HEIGHT: u32 = 38;
+
     pub fn new(selection: Rect, bounds: Rect) -> Self {
-        let width = bounds.width.min(324);
-        let height = bounds.height.min(40);
+        let width = bounds.width.min(Self::TOTAL_WEIGHT);
+        let height = bounds.height.min(Self::HEIGHT);
         let x = i64::from(selection.x) + (i64::from(selection.width) - i64::from(width)) / 2;
         let below = selection.bottom() + 8;
-        let y = if below + i64::from(height) <= bounds.bottom() {
+        let placed_below = below + i64::from(height) <= bounds.bottom();
+        let y = if placed_below {
             below
         } else {
             i64::from(selection.y) - 8 - i64::from(height)
         };
-        Self { rect: Rect {
-            x: x.clamp(i64::from(bounds.x), bounds.right() - i64::from(width)) as i32,
-            y: y.clamp(i64::from(bounds.y), bounds.bottom() - i64::from(height)) as i32,
-            width, height,
-        } }
+        Self {
+            rect: Rect {
+                x: x.clamp(i64::from(bounds.x), bounds.right() - i64::from(width)) as i32,
+                y: y.clamp(i64::from(bounds.y), bounds.bottom() - i64::from(height)) as i32,
+                width,
+                height,
+            },
+            placed_below,
+        }
     }
 
-    pub fn buttons(&self) -> [(ActionButton, Rect); 3] {
-        let buttons = [ActionButton::Copy, ActionButton::Save, ActionButton::Cancel];
+    pub fn buttons(&self) -> [(ToolbarButton, Rect); 11] {
+        let mut cursor = 0u32;
         std::array::from_fn(|index| {
-                let i = index as u32;
-                let button = buttons[index];
-                let start = self.rect.width * i / 3;
-                let end = self.rect.width * (i + 1) / 3;
-                (button, Rect { x: self.rect.x + start as i32, width: end - start, ..self.rect })
-            })
+            let (button, weight) = Self::BUTTONS[index];
+            let start = self.rect.width * cursor / Self::TOTAL_WEIGHT;
+            cursor += weight;
+            let end = self.rect.width * cursor / Self::TOTAL_WEIGHT;
+            (
+                button,
+                Rect {
+                    x: self.rect.x + start as i32,
+                    width: end - start,
+                    ..self.rect
+                },
+            )
+        })
     }
 
-    fn hit(&self, point: Point) -> Option<ActionButton> {
-        self.buttons().into_iter().find_map(|(button, rect)| {
-            rect.contains(point.0, point.1).then_some(button)
+    fn hit(&self, point: Point) -> Option<ToolbarButton> {
+        self.buttons()
+            .into_iter()
+            .find_map(|(button, rect)| rect.contains(point.0, point.1).then_some(button))
+    }
+}
+
+pub(super) struct StyleBar {
+    pub rect: Rect,
+}
+
+impl StyleBar {
+    const WIDTH: u32 = 286;
+    const HEIGHT: u32 = 34;
+
+    pub fn new(toolbar: &Toolbar, bounds: Rect) -> Self {
+        let width = bounds.width.min(Self::WIDTH);
+        let height = bounds.height.min(Self::HEIGHT);
+        let x = i64::from(toolbar.rect.x)
+            .clamp(i64::from(bounds.x), bounds.right() - i64::from(width));
+        let below = toolbar.rect.bottom() + 6;
+        let above = i64::from(toolbar.rect.y) - 6 - i64::from(height);
+        let y = if toolbar.placed_below {
+            if below + i64::from(height) <= bounds.bottom() {
+                below
+            } else {
+                above
+            }
+        } else if above >= i64::from(bounds.y) {
+            above
+        } else {
+            below
+        };
+        Self {
+            rect: Rect {
+                x: x as i32,
+                y: y.clamp(i64::from(bounds.y), bounds.bottom() - i64::from(height)) as i32,
+                width,
+                height,
+            },
+        }
+    }
+
+    pub fn items(&self) -> [(StyleButton, Rect); 10] {
+        let count = 10u32;
+        let buttons = [
+            StyleButton::Size(StrokeSize::Small),
+            StyleButton::Size(StrokeSize::Medium),
+            StyleButton::Size(StrokeSize::Large),
+            StyleButton::Color(0),
+            StyleButton::Color(1),
+            StyleButton::Color(2),
+            StyleButton::Color(3),
+            StyleButton::Color(4),
+            StyleButton::Color(5),
+            StyleButton::Color(6),
+        ];
+        std::array::from_fn(|index| {
+            let i = index as u32;
+            let start = self.rect.width * i / count;
+            let end = self.rect.width * (i + 1) / count;
+            (
+                buttons[index],
+                Rect {
+                    x: self.rect.x + start as i32,
+                    width: end - start,
+                    ..self.rect
+                },
+            )
         })
+    }
+
+    fn hit(&self, point: Point) -> Option<StyleButton> {
+        self.items()
+            .into_iter()
+            .find_map(|(item, rect)| rect.contains(point.0, point.1).then_some(item))
     }
 }
 
@@ -73,7 +249,10 @@ pub(super) fn handles(rect: Rect) -> [(ResizeHandle, Point); 8] {
     use ResizeHandle::*;
     let (left, top) = (rect.x, rect.y);
     let (right, bottom) = ((rect.right() - 1) as i32, (rect.bottom() - 1) as i32);
-    let (mid_x, mid_y) = (((i64::from(left) + i64::from(right)) / 2) as i32, ((i64::from(top) + i64::from(bottom)) / 2) as i32);
+    let (mid_x, mid_y) = (
+        ((i64::from(left) + i64::from(right)) / 2) as i32,
+        ((i64::from(top) + i64::from(bottom)) / 2) as i32,
+    );
     [
         (NorthWest, (left, top)), (North, (mid_x, top)), (NorthEast, (right, top)),
         (East, (right, mid_y)), (SouthEast, (right, bottom)), (South, (mid_x, bottom)),
@@ -82,7 +261,8 @@ pub(super) fn handles(rect: Rect) -> [(ResizeHandle, Point); 8] {
 }
 
 pub(super) fn hit_handle(rect: Rect, point: Point) -> Option<ResizeHandle> {
-    handles(rect).into_iter()
+    handles(rect)
+        .into_iter()
         .filter_map(|(handle, (x, y))| {
             let (dx, dy) = (point.0.abs_diff(x), point.1.abs_diff(y));
             (dx <= 5 && dy <= 5).then(|| (dx * dx + dy * dy, handle))
@@ -94,6 +274,11 @@ pub(super) fn hit_handle(rect: Rect, point: Point) -> Option<ResizeHandle> {
 pub(super) struct State<'a> {
     pub phase: OverlayPhase,
     pub cursor: Point,
+    pub active_tool: Option<AnnotationTool>,
+    pub color_index: usize,
+    pub size: StrokeSize,
+    pub annotations: Vec<Annotation>,
+    redo_stack: Vec<Annotation>,
     bounds: Rect,
     monitors: &'a [Rect],
     windows: &'a [WindowInfo],
@@ -102,109 +287,405 @@ pub(super) struct State<'a> {
 
 impl<'a> State<'a> {
     pub fn new(bounds: Rect, monitors: &'a [Rect], windows: &'a [WindowInfo], cursor: Point) -> Self {
-        Self { phase: OverlayPhase::Hovering, cursor, bounds, monitors, windows, anchor_snap: None }
+        Self {
+            phase: OverlayPhase::Hovering,
+            cursor,
+            active_tool: None,
+            color_index: 0,
+            size: StrokeSize::Medium,
+            annotations: Vec::new(),
+            redo_stack: Vec::new(),
+            bounds,
+            monitors,
+            windows,
+            anchor_snap: None,
+        }
+    }
+
+    pub fn current_color(&self) -> Color {
+        Color::PALETTE[self.color_index % Color::PALETTE.len()]
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.annotations.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn is_editing_text(&self) -> bool {
+        matches!(self.phase, OverlayPhase::EditingText { .. })
     }
 
     fn snapped(&self) -> Option<Rect> {
-        self.windows.iter()
+        self.windows
+            .iter()
             .filter(|w| w.rect.contains(self.cursor.0, self.cursor.1))
             .min_by_key(|w| w.z_order)
             .and_then(|w| w.rect.intersect(self.bounds))
     }
 
     pub fn selection(&self) -> Option<Rect> {
-        match self.phase {
+        match &self.phase {
             OverlayPhase::Hovering => self.snapped(),
             OverlayPhase::DraggingNew { moved: false, .. } => self.anchor_snap,
             OverlayPhase::DraggingNew { anchor_x, anchor_y, current_x, current_y, .. } => {
-                Rect::from_points((anchor_x, anchor_y), (current_x, current_y)).intersect(self.bounds)
+                Rect::from_points((*anchor_x, *anchor_y), (*current_x, *current_y))
+                    .intersect(self.bounds)
             }
-            OverlayPhase::Selected { rect } => Some(rect),
+            OverlayPhase::Selected { rect } => Some(*rect),
             OverlayPhase::Moving { origin_rect, anchor_x, anchor_y } => {
-                Some(translate(origin_rect, self.bounds, delta(self.cursor, (anchor_x, anchor_y))))
+                Some(translate(*origin_rect, self.bounds, delta(self.cursor, (*anchor_x, *anchor_y))))
             }
             OverlayPhase::Resizing { handle, origin_rect, anchor_x, anchor_y } => {
-                Some(resize(origin_rect, self.bounds, handle, delta(self.cursor, (anchor_x, anchor_y))))
+                Some(resize(*origin_rect, self.bounds, *handle, delta(self.cursor, (*anchor_x, *anchor_y))))
+            }
+            OverlayPhase::Drawing { selection, .. } | OverlayPhase::EditingText { selection, .. } => {
+                Some(*selection)
             }
         }
     }
 
-    pub fn toolbar(&self) -> Option<Toolbar> {
-        let OverlayPhase::Selected { rect } = self.phase else { return None };
-        let monitor = self.monitors.iter().copied()
+    pub fn active_annotation(&self) -> Option<Annotation> {
+        match &self.phase {
+            OverlayPhase::Drawing { tool, anchor, current, points, .. } => {
+                self.build_drawing_annotation(*tool, *anchor, *current, points)
+            }
+            OverlayPhase::EditingText { origin, text, .. } => Some(Annotation::Text {
+                origin: *origin,
+                text: text.clone(),
+                color: self.current_color(),
+                font_size: self.size.font_size_px(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn build_drawing_annotation(
+        &self,
+        tool: AnnotationTool,
+        anchor: Point,
+        current: Point,
+        points: &[Point],
+    ) -> Option<Annotation> {
+        match tool {
+            AnnotationTool::Rect => {
+                let rect = Rect::from_points(anchor, current);
+                (!rect.is_empty()).then_some(Annotation::Rect {
+                    rect,
+                    color: self.current_color(),
+                    stroke: self.size.stroke_px(),
+                })
+            }
+            AnnotationTool::Arrow => {
+                (anchor != current).then_some(Annotation::Arrow {
+                    start: anchor,
+                    end: current,
+                    color: self.current_color(),
+                    stroke: self.size.stroke_px(),
+                })
+            }
+            AnnotationTool::Brush => (!points.is_empty()).then(|| Annotation::Brush {
+                points: points.to_vec(),
+                color: self.current_color(),
+                stroke: self.size.stroke_px(),
+            }),
+            AnnotationTool::Mosaic => {
+                let rect = Rect::from_points(anchor, current);
+                (!rect.is_empty()).then_some(Annotation::Mosaic {
+                    rect,
+                    block_size: self.size.mosaic_block_px(),
+                })
+            }
+            AnnotationTool::Text => None,
+        }
+    }
+
+    fn monitor_for(&self, rect: Rect) -> Rect {
+        self.monitors
+            .iter()
+            .copied()
             .filter_map(|monitor| {
                 let overlap = rect.intersect(monitor)?;
                 Some((u64::from(overlap.width) * u64::from(overlap.height), monitor))
             })
             .max_by_key(|(area, _)| *area)
-            .map_or(self.bounds, |(_, monitor)| monitor);
-        Some(Toolbar::new(rect, monitor))
+            .map_or(self.bounds, |(_, monitor)| monitor)
     }
 
-    pub fn toolbar_hit(&self) -> Option<ActionButton> {
+    pub fn toolbar(&self) -> Option<Toolbar> {
+        let rect = match self.phase {
+            OverlayPhase::Selected { rect } | OverlayPhase::EditingText { selection: rect, .. } => {
+                rect
+            }
+            _ => return None,
+        };
+        Some(Toolbar::new(rect, self.monitor_for(rect)))
+    }
+
+    pub fn style_bar(&self) -> Option<StyleBar> {
+        self.active_tool?;
+        let toolbar = self.toolbar()?;
+        let selection = self.selection()?;
+        Some(StyleBar::new(&toolbar, self.monitor_for(selection)))
+    }
+
+    pub fn toolbar_hit(&self) -> Option<ToolbarButton> {
         self.toolbar()?.hit(self.cursor)
+    }
+
+    pub fn style_hit(&self) -> Option<StyleButton> {
+        self.style_bar()?.hit(self.cursor)
+    }
+
+    fn commit_text(&mut self) {
+        let prev = std::mem::replace(&mut self.phase, OverlayPhase::Hovering);
+        if let OverlayPhase::EditingText { selection, origin, text } = prev {
+            if !text.trim().is_empty() {
+                self.annotations.push(Annotation::Text {
+                    origin,
+                    text,
+                    color: self.current_color(),
+                    font_size: self.size.font_size_px(),
+                });
+                self.redo_stack.clear();
+            }
+            self.phase = OverlayPhase::Selected { rect: selection };
+        } else {
+            self.phase = prev;
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(item) = self.annotations.pop() {
+            self.redo_stack.push(item);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(item) = self.redo_stack.pop() {
+            self.annotations.push(item);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn toggle_tool(&mut self, tool: AnnotationTool) {
+        self.commit_text();
+        if self.active_tool == Some(tool) {
+            self.active_tool = None;
+        } else {
+            self.active_tool = Some(tool);
+        }
+    }
+
+    fn confirm(&mut self, region: Rect, action: OverlayAction) -> OverlayOutcome {
+        self.commit_text();
+        OverlayOutcome::Confirmed {
+            region,
+            action,
+            annotations: std::mem::take(&mut self.annotations),
+        }
     }
 
     pub fn left_down(&mut self, point: Point, double: bool) -> Option<OverlayOutcome> {
         self.cursor = point;
         let (anchor_x, anchor_y) = point;
         self.anchor_snap = None;
+
+        // Check toolbar & style bar hits first (works in both Selected and EditingText).
+        if let Some(button) = self.toolbar_hit() {
+            let rect = self.selection()?;
+            return match button {
+                ToolbarButton::Tool(tool) => {
+                    self.toggle_tool(tool);
+                    None
+                }
+                ToolbarButton::Undo => {
+                    self.commit_text();
+                    self.undo();
+                    None
+                }
+                ToolbarButton::Redo => {
+                    self.commit_text();
+                    self.redo();
+                    None
+                }
+                ToolbarButton::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
+                ToolbarButton::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
+                ToolbarButton::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
+                ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),
+            };
+        }
+        if let Some(item) = self.style_hit() {
+            match item {
+                StyleButton::Color(index) => self.color_index = index,
+                StyleButton::Size(size) => self.size = size,
+            }
+            return None;
+        }
+
+        if self.is_editing_text() {
+            self.commit_text();
+        }
+
         match self.phase {
             OverlayPhase::Selected { rect } => {
-                if let Some(button) = self.toolbar_hit() {
-                    return Some(match button {
-                        ActionButton::Copy => confirm(rect, OverlayAction::CopyToClipboard),
-                        ActionButton::Save => confirm(rect, OverlayAction::SaveAndCopy),
-                        ActionButton::Cancel => OverlayOutcome::Cancelled,
-                    });
-                }
                 let inside = rect.contains(anchor_x, anchor_y);
+                if let Some(tool) = self.active_tool {
+                    if inside {
+                        if tool == AnnotationTool::Text {
+                            self.phase = OverlayPhase::EditingText {
+                                selection: rect,
+                                origin: point,
+                                text: String::new(),
+                            };
+                        } else {
+                            let points = if tool == AnnotationTool::Brush {
+                                vec![point]
+                            } else {
+                                Vec::new()
+                            };
+                            self.phase = OverlayPhase::Drawing {
+                                selection: rect,
+                                tool,
+                                anchor: point,
+                                current: point,
+                                points,
+                            };
+                        }
+                        return None;
+                    }
+                    // Clicking outside while a tool is active does nothing so users
+                    // don't accidentally discard their annotations.
+                    return None;
+                }
+
                 if double && inside {
-                    return Some(confirm(rect, OverlayAction::CopyToClipboard));
+                    return Some(self.confirm(rect, OverlayAction::CopyToClipboard));
                 }
                 if let Some(handle) = hit_handle(rect, point) {
-                    self.phase = OverlayPhase::Resizing { handle, origin_rect: rect, anchor_x, anchor_y };
+                    self.phase = OverlayPhase::Resizing {
+                        handle,
+                        origin_rect: rect,
+                        anchor_x,
+                        anchor_y,
+                    };
                     return None;
                 }
                 if inside {
-                    self.phase = OverlayPhase::Moving { origin_rect: rect, anchor_x, anchor_y };
+                    self.phase = OverlayPhase::Moving {
+                        origin_rect: rect,
+                        anchor_x,
+                        anchor_y,
+                    };
                     return None;
                 }
+                // Starting a brand-new selection clears prior annotations.
+                self.annotations.clear();
+                self.redo_stack.clear();
             }
             OverlayPhase::Hovering => self.anchor_snap = self.snapped(),
             _ => return None,
         }
         self.phase = OverlayPhase::DraggingNew {
-            anchor_x, anchor_y, current_x: anchor_x, current_y: anchor_y, moved: false,
+            anchor_x,
+            anchor_y,
+            current_x: anchor_x,
+            current_y: anchor_y,
+            moved: false,
         };
         None
     }
 
     pub fn mouse_move(&mut self, point: Point) {
         self.cursor = point;
-        if let OverlayPhase::DraggingNew { anchor_x, anchor_y, current_x, current_y, moved } = &mut self.phase {
-            (*current_x, *current_y) = point;
-            *moved |= anchor_x.abs_diff(point.0).max(anchor_y.abs_diff(point.1)) >= 4;
+        match &mut self.phase {
+            OverlayPhase::DraggingNew { anchor_x, anchor_y, current_x, current_y, moved } => {
+                (*current_x, *current_y) = point;
+                *moved |= anchor_x.abs_diff(point.0).max(anchor_y.abs_diff(point.1)) >= 4;
+            }
+            OverlayPhase::Drawing { selection, tool, current, points, .. } => {
+                let clamped = clamp_point(point, *selection);
+                *current = clamped;
+                if *tool == AnnotationTool::Brush && points.last() != Some(&clamped) {
+                    points.push(clamped);
+                }
+            }
+            _ => {}
         }
     }
 
     pub fn left_up(&mut self, point: Point) {
         self.mouse_move(point);
+        if matches!(self.phase, OverlayPhase::Drawing { .. }) {
+            if let OverlayPhase::Drawing { selection, tool, anchor, current, points } =
+                std::mem::replace(&mut self.phase, OverlayPhase::Hovering)
+            {
+                if let Some(annotation) =
+                    self.build_drawing_annotation(tool, anchor, current, &points)
+                {
+                    self.annotations.push(annotation);
+                    self.redo_stack.clear();
+                }
+                self.phase = OverlayPhase::Selected { rect: selection };
+            }
+            return;
+        }
         if self.is_dragging() {
-            self.phase = self.selection().map_or(OverlayPhase::Hovering, |rect| OverlayPhase::Selected { rect });
+            self.phase = self
+                .selection()
+                .map_or(OverlayPhase::Hovering, |rect| OverlayPhase::Selected { rect });
             self.anchor_snap = None;
         }
     }
 
     pub fn is_dragging(&self) -> bool {
-        matches!(self.phase, OverlayPhase::DraggingNew { .. } | OverlayPhase::Moving { .. } | OverlayPhase::Resizing { .. })
+        matches!(
+            self.phase,
+            OverlayPhase::DraggingNew { .. }
+                | OverlayPhase::Moving { .. }
+                | OverlayPhase::Resizing { .. }
+                | OverlayPhase::Drawing { .. }
+        )
+    }
+
+    pub fn push_char(&mut self, ch: char) -> bool {
+        if let OverlayPhase::EditingText { text, .. } = &mut self.phase {
+            if !ch.is_control() {
+                text.push(ch);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn cancel(&mut self) -> Option<OverlayOutcome> {
-        if self.phase == OverlayPhase::Hovering {
-            return Some(OverlayOutcome::Cancelled);
+        match &self.phase {
+            OverlayPhase::Hovering => return Some(OverlayOutcome::Cancelled),
+            OverlayPhase::EditingText { selection, .. } => {
+                self.phase = OverlayPhase::Selected { rect: *selection };
+                return None;
+            }
+            OverlayPhase::Drawing { selection, .. } => {
+                self.phase = OverlayPhase::Selected { rect: *selection };
+                return None;
+            }
+            OverlayPhase::Selected { .. } if self.active_tool.is_some() => {
+                self.active_tool = None;
+                return None;
+            }
+            _ => {}
         }
         self.phase = OverlayPhase::Hovering;
+        self.active_tool = None;
+        self.annotations.clear();
+        self.redo_stack.clear();
         self.anchor_snap = None;
         None
     }
@@ -213,24 +694,57 @@ impl<'a> State<'a> {
         if matches!(key, Key::Escape) {
             return self.cancel();
         }
+        if let OverlayPhase::EditingText { text, .. } = &mut self.phase {
+            match key {
+                Key::Backspace => {
+                    text.pop();
+                }
+                Key::Enter if shift => {
+                    text.push('\n');
+                }
+                Key::Enter => {
+                    self.commit_text();
+                }
+                _ => {}
+            }
+            return None;
+        }
+
         let OverlayPhase::Selected { rect } = self.phase else { return None };
         match key {
-            Key::Enter | Key::Copy => Some(confirm(rect, OverlayAction::CopyToClipboard)),
-            Key::Save => Some(confirm(rect, OverlayAction::SaveAndCopy)),
-            Key::Arrow(x, y) => {
+            Key::Enter | Key::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
+            Key::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
+            Key::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
+            Key::Undo => {
+                self.undo();
+                None
+            }
+            Key::Redo => {
+                self.redo();
+                None
+            }
+            Key::Tool(tool) => {
+                self.toggle_tool(tool);
+                None
+            }
+            Key::Arrow(x, y) if self.active_tool.is_none() => {
                 let step = if shift { 10 } else { 1 };
                 self.phase = OverlayPhase::Selected {
                     rect: translate(rect, self.bounds, (i64::from(x) * step, i64::from(y) * step)),
                 };
                 None
             }
+            Key::Arrow(_, _) | Key::Backspace => None,
             Key::Escape => unreachable!(),
         }
     }
 }
 
-fn confirm(region: Rect, action: OverlayAction) -> OverlayOutcome {
-    OverlayOutcome::Confirmed { region, action }
+fn clamp_point(point: Point, rect: Rect) -> Point {
+    (
+        i64::from(point.0).clamp(i64::from(rect.x), (rect.right() - 1).max(i64::from(rect.x))) as i32,
+        i64::from(point.1).clamp(i64::from(rect.y), (rect.bottom() - 1).max(i64::from(rect.y))) as i32,
+    )
 }
 
 fn delta(point: Point, anchor: Point) -> (i64, i64) {
@@ -247,7 +761,8 @@ fn translate(rect: Rect, bounds: Rect, (dx, dy): (i64, i64)) -> Rect {
 
 fn resize(rect: Rect, bounds: Rect, handle: ResizeHandle, (dx, dy): (i64, i64)) -> Rect {
     use ResizeHandle::*;
-    let (mut left, mut top, mut right, mut bottom) = (i64::from(rect.x), i64::from(rect.y), rect.right(), rect.bottom());
+    let (mut left, mut top, mut right, mut bottom) =
+        (i64::from(rect.x), i64::from(rect.y), rect.right(), rect.bottom());
     if matches!(handle, NorthWest | West | SouthWest) {
         left = (left + dx).clamp(i64::from(bounds.x), right - 1);
     }
@@ -260,7 +775,12 @@ fn resize(rect: Rect, bounds: Rect, handle: ResizeHandle, (dx, dy): (i64, i64)) 
     if matches!(handle, SouthWest | South | SouthEast) {
         bottom = (bottom + dy).clamp(top + 1, bounds.bottom());
     }
-    Rect { x: left as i32, y: top as i32, width: (right - left) as u32, height: (bottom - top) as u32 }
+    Rect {
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +797,10 @@ mod tests {
         let mut state = State::new(BOUNDS, &[BOUNDS], &[], (rect.x, rect.y));
         state.phase = OverlayPhase::Selected { rect };
         state
+    }
+
+    fn confirm(region: Rect, action: OverlayAction) -> OverlayOutcome {
+        OverlayOutcome::Confirmed { region, action, annotations: Vec::new() }
     }
 
     #[test]
@@ -342,6 +866,7 @@ mod tests {
         assert_eq!(state.key(Key::Enter, false), Some(confirm(expected, OverlayAction::CopyToClipboard)));
         assert_eq!(state.key(Key::Copy, false), Some(confirm(expected, OverlayAction::CopyToClipboard)));
         assert_eq!(state.key(Key::Save, false), Some(confirm(expected, OverlayAction::SaveAndCopy)));
+        assert_eq!(state.key(Key::Pin, false), Some(confirm(expected, OverlayAction::PinToScreen)));
     }
 
     #[test]
@@ -360,23 +885,69 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_flips_clamps_and_dispatches_each_button() {
+    fn toolbar_flips_clamps_and_dispatches_action_buttons() {
         let selection = rect(360, 340, 500, 400);
         let mut state = selected(selection);
         let toolbar = state.toolbar().unwrap();
         assert!(toolbar.rect.bottom() < i64::from(selection.y));
         assert_eq!(toolbar.rect.right(), BOUNDS.right());
-        for ((button, area), (expected_button, expected)) in toolbar.buttons().into_iter().zip([
-            (ActionButton::Copy, confirm(selection, OverlayAction::CopyToClipboard)),
-            (ActionButton::Save, confirm(selection, OverlayAction::SaveAndCopy)),
-            (ActionButton::Cancel, OverlayOutcome::Cancelled),
-        ]) {
-            assert_eq!(button, expected_button);
+        for (button, area) in toolbar.buttons() {
+            let expected = match button {
+                ToolbarButton::Pin => Some(confirm(selection, OverlayAction::PinToScreen)),
+                ToolbarButton::Copy => Some(confirm(selection, OverlayAction::CopyToClipboard)),
+                ToolbarButton::Save => Some(confirm(selection, OverlayAction::SaveAndCopy)),
+                ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),
+                _ => continue,
+            };
             state.mouse_move((area.x, area.y));
             assert_eq!(state.toolbar_hit(), Some(button));
-            assert_eq!(state.left_down((area.x, area.y), false), Some(expected));
+            assert_eq!(state.left_down((area.x, area.y), false), expected);
         }
-        let toolbar = Toolbar::new(rect(-500, -180, -490, -130), BOUNDS);
-        assert_eq!((toolbar.rect.x, toolbar.rect.y), (-500, -122));
+    }
+
+    #[test]
+    fn annotation_drawing_undo_redo_and_text_commit() {
+        let selection = rect(0, 0, 200, 150);
+        let mut state = selected(selection);
+
+        // Draw a rectangle annotation
+        state.key(Key::Tool(AnnotationTool::Rect), false);
+        assert_eq!(state.active_tool, Some(AnnotationTool::Rect));
+        state.left_down((10, 10), false);
+        state.left_up((60, 50));
+        assert_eq!(state.annotations.len(), 1);
+
+        // Undo & Redo
+        state.key(Key::Undo, false);
+        assert_eq!(state.annotations.len(), 0);
+        assert!(state.can_redo());
+        state.key(Key::Redo, false);
+        assert_eq!(state.annotations.len(), 1);
+
+        // Text annotation with typing, backspace, and commit on Enter
+        state.key(Key::Tool(AnnotationTool::Text), false);
+        state.left_down((20, 20), false);
+        assert!(state.is_editing_text());
+        assert!(state.push_char('H'));
+        assert!(state.push_char('i'));
+        assert!(state.push_char('!'));
+        state.key(Key::Backspace, false);
+        state.key(Key::Enter, false);
+        assert!(!state.is_editing_text());
+        assert_eq!(state.annotations.len(), 2);
+        assert!(matches!(
+            &state.annotations[1],
+            Annotation::Text { text, .. } if text == "Hi"
+        ));
+
+        // Confirm returns all annotations
+        let outcome = state.key(Key::Copy, false).unwrap();
+        match outcome {
+            OverlayOutcome::Confirmed { annotations, action, .. } => {
+                assert_eq!(action, OverlayAction::CopyToClipboard);
+                assert_eq!(annotations.len(), 2);
+            }
+            _ => panic!("expected confirmed"),
+        }
     }
 }

@@ -75,7 +75,7 @@ fn capture(capturer: &mut ScreenCapturer, capturing: &Cell<bool>) {
     if capturing.replace(true) {
         return;
     }
-    let result = capture_now::run(capturer);
+    let result = capture_now::run(capturer, false);
     capturing.set(false);
     if let Err(error) = result {
         eprintln!("capturetool: {error}");

@@ -9,24 +9,31 @@ use ::windows::Win32::Graphics::Direct3D11::*;
 use ::windows::Win32::Graphics::DirectWrite::*;
 use ::windows::Win32::Graphics::Dxgi::Common::*;
 use ::windows::Win32::Graphics::Dxgi::*;
-use capture_core::{CapturedImage, PixelFormat, Rect};
+use capture_core::{arrow_geometry, Annotation, CapturedImage, Color, PixelFormat, Rect};
 use capture_platform::MonitorCapture;
 
-use crate::state::{handles, ActionButton, OverlayPhase, Point, State, Toolbar};
+use crate::state::{
+    handles, AnnotationTool, OverlayPhase, Point, State, StrokeSize, StyleBar, StyleButton,
+    Toolbar, ToolbarButton,
+};
 use crate::OverlayError;
 
 const CYAN: D2D1_COLOR_F = color(0x00B8FF, 1.0);
 const WHITE: D2D1_COLOR_F = color(0xFFFFFF, 1.0);
-const PANEL: D2D1_COLOR_F = color(0x18181B, 230.0 / 255.0);
+const MUTED: D2D1_COLOR_F = color(0xA1A1AA, 0.55);
+const PANEL: D2D1_COLOR_F = color(0x18181B, 235.0 / 255.0);
 const DIM: D2D1_COLOR_F = color(0x000000, 0.48);
 const BLACK: D2D1_COLOR_F = color(0x000000, 1.0);
 
 pub(super) struct Graphics {
     d3d: ID3D11Device,
+    d2d_factory: ID2D1Factory1,
     d2d: ID2D1Device,
     factory: IDXGIFactory2,
+    write: IDWriteFactory,
     label: IDWriteTextFormat,
     loupe_label: IDWriteTextFormat,
+    round_stroke: ID2D1StrokeStyle1,
 }
 
 impl Graphics {
@@ -34,19 +41,34 @@ impl Graphics {
         unsafe {
             let mut d3d = None;
             D3D11CreateDevice(
-                None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
-                Some(&mut d3d), None, None,
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
             )?;
-            let d3d: ID3D11Device = d3d.ok_or(OverlayError::InvalidCapture("D3D11 returned no device"))?;
+            let d3d: ID3D11Device =
+                d3d.ok_or(OverlayError::InvalidCapture("D3D11 returned no device"))?;
             let dxgi: IDXGIDevice = d3d.cast()?;
             let factory = dxgi.GetAdapter()?.GetParent::<IDXGIFactory2>()?;
-            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = d2d_factory.CreateDevice(&dxgi)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let label = text_format(&write, 14.0)?;
+            let label = text_format(&write, 12.5)?;
             let loupe_label = text_format(&write, 11.0)?;
-            Ok(Self { d3d, d2d, factory, label, loupe_label })
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            let round_stroke = d2d_factory.CreateStrokeStyle(&stroke_props, None)?;
+            Ok(Self { d3d, d2d_factory, d2d, factory, write, label, loupe_label, round_stroke })
         }
     }
 
@@ -57,10 +79,14 @@ impl Graphics {
             .map_err(|_| OverlayError::InvalidCapture("capture row is too wide"))?;
         unsafe {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: bounds.width, Height: bounds.height, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Width: bounds.width,
+                Height: bounds.height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
@@ -71,35 +97,49 @@ impl Graphics {
             context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
             let surface = swap_chain.GetBuffer::<IDXGISurface>(0)?;
             let target = context.CreateBitmapFromDxgiSurface(
-                &surface, Some(&bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW)),
+                &surface,
+                Some(&bitmap_properties(
+                    D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                )),
             )?;
             context.SetTarget(&target);
             let bitmap = context.CreateBitmap(
                 D2D_SIZE_U { width: bounds.width, height: bounds.height },
-                Some(pixels.as_ptr().cast()), pitch, &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE),
+                Some(pixels.as_ptr().cast()),
+                pitch,
+                &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE),
             )?;
             let brush = context.cast::<ID2D1RenderTarget>()?.CreateSolidColorBrush(&WHITE, None)?;
             Ok(View {
-                bounds, context, bitmap, swap_chain, brush, pixels, stride,
-                label: self.label.clone(), loupe_label: self.loupe_label.clone(),
+                bounds,
+                d2d_factory: self.d2d_factory.clone(),
+                write: self.write.clone(),
+                context,
+                bitmap,
+                swap_chain,
+                brush,
+                round_stroke: self.round_stroke.clone(),
+                pixels,
+                stride,
+                label: self.label.clone(),
+                loupe_label: self.loupe_label.clone(),
             })
         }
     }
 }
 
-fn bgra_pixels(image: &CapturedImage) -> Result<(Cow<'_, [u8]>, usize), OverlayError> {
-    // Borrow complete BGRA rows for the upload. The conversion path validates
-    // captures with an unusual stride and packs the rows before handing them to D2D.
+pub(super) fn bgra_pixels(image: &CapturedImage) -> Result<(Cow<'_, [u8]>, usize), OverlayError> {
     if image.format == PixelFormat::Bgra8
         && (image.width as usize).checked_mul(4).is_some_and(|row| row <= image.stride)
-        && image.stride.checked_mul(image.height as usize)
+        && image
+            .stride
+            .checked_mul(image.height as usize)
             .is_some_and(|len| len <= image.pixels.len())
     {
         return Ok((Cow::Borrowed(&image.pixels), image.stride));
     }
 
     let mut rgba = image.to_rgba8_sdr()?;
-    // The D2D bitmap ignores alpha, so only the red and blue channels need swapping.
     for pixel in rgba.pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -108,16 +148,26 @@ fn bgra_pixels(image: &CapturedImage) -> Result<(Cow<'_, [u8]>, usize), OverlayE
 
 fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-        dpiX: 96.0, dpiY: 96.0, bitmapOptions: options,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: options,
         ..Default::default()
     }
 }
 
 unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> ::windows::core::Result<IDWriteTextFormat> {
     let format = factory.CreateTextFormat(
-        w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"),
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        w!("en-us"),
     )?;
     format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -125,12 +175,34 @@ unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> ::windows::core::R
     Ok(format)
 }
 
+unsafe fn annotation_text_format(
+    factory: &IDWriteFactory,
+    size: f32,
+) -> ::windows::core::Result<IDWriteTextFormat> {
+    let format = factory.CreateTextFormat(
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        w!("en-us"),
+    )?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(format)
+}
+
 pub(super) struct View<'a> {
     bounds: Rect,
+    d2d_factory: ID2D1Factory1,
+    write: IDWriteFactory,
     context: ID2D1DeviceContext,
     bitmap: ID2D1Bitmap1,
     swap_chain: IDXGISwapChain1,
     brush: ID2D1SolidColorBrush,
+    round_stroke: ID2D1StrokeStyle1,
     pixels: Cow<'a, [u8]>,
     stride: usize,
     label: IDWriteTextFormat,
@@ -138,21 +210,62 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &self, views: &[Self], state: &State<'_>, selection: Option<Rect>,
-        toolbar: Option<&Toolbar>, hovered: Option<ActionButton>,
+        &self,
+        views: &[Self],
+        state: &State<'_>,
+        selection: Option<Rect>,
+        active_annotation: Option<&Annotation>,
+        toolbar: Option<&Toolbar>,
+        style_bar: Option<&StyleBar>,
+        hovered: Option<ToolbarButton>,
+        hovered_style: Option<StyleButton>,
     ) -> Result<(), OverlayError> {
         unsafe {
             self.context.BeginDraw();
-            self.target().DrawBitmap(&self.bitmap, None, 1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
-            let show_handles = matches!(state.phase, OverlayPhase::Selected { .. });
+            self.target().DrawBitmap(
+                &self.bitmap,
+                None,
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            );
+
+            if let Some(sel) = selection {
+                if !state.annotations.is_empty() || active_annotation.is_some() {
+                    if let Some(clip) = self.bounds.intersect(sel) {
+                        let clip_rect = self.local(clip);
+                        self.target()
+                            .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+                        for ann in &state.annotations {
+                            self.draw_annotation(views, ann, false);
+                        }
+                        if let Some(ann) = active_annotation {
+                            self.draw_annotation(views, ann, state.is_editing_text());
+                        }
+                        self.target().PopAxisAlignedClip();
+                    }
+                }
+            }
+
+            let show_handles =
+                matches!(state.phase, OverlayPhase::Selected { .. }) && state.active_tool.is_none();
             self.draw_selection(views, selection, show_handles);
+
             if let Some(toolbar) = toolbar.filter(|bar| self.bounds.intersect(bar.rect).is_some()) {
-                self.draw_toolbar(toolbar, hovered);
+                self.draw_toolbar(toolbar, state, hovered);
+            }
+            if let Some(bar) = style_bar.filter(|bar| self.bounds.intersect(bar.rect).is_some()) {
+                self.draw_style_bar(bar, state, hovered_style);
             }
             if self.bounds.contains(state.cursor.0, state.cursor.1)
-                && matches!(state.phase, OverlayPhase::Hovering | OverlayPhase::DraggingNew { .. } | OverlayPhase::Resizing { .. })
+                && matches!(
+                    state.phase,
+                    OverlayPhase::Hovering
+                        | OverlayPhase::DraggingNew { .. }
+                        | OverlayPhase::Resizing { .. }
+                )
             {
                 self.draw_loupe(views, state.cursor);
             }
@@ -164,6 +277,146 @@ impl View<'_> {
 
     fn target(&self) -> &ID2D1RenderTarget {
         &self.context
+    }
+
+    fn draw_annotation(&self, views: &[Self], annotation: &Annotation, editing: bool) {
+        match annotation {
+            Annotation::Rect { rect, color, stroke } => {
+                if rect.is_empty() {
+                    return;
+                }
+                let r = self.local(*rect);
+                let s = (*stroke).max(1) as f32;
+                let c = to_d2d_color(*color);
+                if s * 2.0 >= r.right - r.left || s * 2.0 >= r.bottom - r.top {
+                    self.fill(r, c);
+                } else {
+                    self.fill(edges(r.left, r.top, r.right, r.top + s), c);
+                    self.fill(edges(r.left, r.bottom - s, r.right, r.bottom), c);
+                    self.fill(edges(r.left, r.top + s, r.left + s, r.bottom - s), c);
+                    self.fill(edges(r.right - s, r.top + s, r.right, r.bottom - s), c);
+                }
+            }
+            Annotation::Arrow { start, end, color, stroke } => {
+                let a = self.local_point(*start);
+                let b = self.local_point(*end);
+                let s = (*stroke).max(1) as f32;
+                let Some((shaft_end, [tip, left, right])) = arrow_geometry(a, b, s) else {
+                    return;
+                };
+                let c = to_d2d_color(*color);
+                unsafe {
+                    self.brush.SetColor(&c);
+                    self.target().DrawLine(
+                        pt(a.0, a.1),
+                        pt(shaft_end.0, shaft_end.1),
+                        &self.brush,
+                        s,
+                        &self.round_stroke,
+                    );
+                    if let Ok(path) = self.d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = path.Open() {
+                            sink.BeginFigure(pt(tip.0, tip.1), D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLine(pt(left.0, left.1));
+                            sink.AddLine(pt(right.0, right.1));
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                self.target().FillGeometry(&path, &self.brush, None);
+                            }
+                        }
+                    }
+                }
+            }
+            Annotation::Brush { points, color, stroke } => {
+                if points.is_empty() {
+                    return;
+                }
+                let s = (*stroke).max(1) as f32;
+                let c = to_d2d_color(*color);
+                unsafe {
+                    self.brush.SetColor(&c);
+                    if points.len() == 1 {
+                        let (x, y) = self.local_point(points[0]);
+                        let ellipse = D2D1_ELLIPSE {
+                            point: pt(x, y),
+                            radiusX: s * 0.5,
+                            radiusY: s * 0.5,
+                        };
+                        self.target().FillEllipse(&ellipse, &self.brush);
+                    } else {
+                        for pair in points.windows(2) {
+                            let a = self.local_point(pair[0]);
+                            let b = self.local_point(pair[1]);
+                            self.target().DrawLine(
+                                pt(a.0, a.1),
+                                pt(b.0, b.1),
+                                &self.brush,
+                                s,
+                                &self.round_stroke,
+                            );
+                        }
+                    }
+                }
+            }
+            Annotation::Mosaic { rect, block_size } => {
+                let Some(clip) = rect.intersect(self.bounds) else {
+                    return;
+                };
+                let block = (*block_size).max(2) as i32;
+                let mut by = clip.y;
+                while i64::from(by) < clip.bottom() {
+                    let bh = (i64::from(by) + i64::from(block)).min(clip.bottom()) as i32;
+                    let mut bx = clip.x;
+                    while i64::from(bx) < clip.right() {
+                        let bw = (i64::from(bx) + i64::from(block)).min(clip.right()) as i32;
+                        if let Some(avg) = sample_block_average(views, bx, by, bw, bh) {
+                            let (lx, ly) = self.local_point((bx, by));
+                            let (rx, ry) = self.local_point((bw, bh));
+                            self.fill(edges(lx, ly, rx, ry), avg);
+                        }
+                        bx = bw;
+                    }
+                    by = bh;
+                }
+            }
+            Annotation::Text { origin, text, color: text_color, font_size } => {
+                let (x, y) = self.local_point(*origin);
+                let display = if editing {
+                    format!("{text}|")
+                } else {
+                    text.clone()
+                };
+                let wide = display.encode_utf16().collect::<Vec<_>>();
+                let c = to_d2d_color(*text_color);
+                unsafe {
+                    let Ok(fmt) = annotation_text_format(&self.write, *font_size as f32) else {
+                        return;
+                    };
+                    let max_w = (self.bounds.width as f32 - x).max(16.0);
+                    let max_h = (self.bounds.height as f32 - y).max(*font_size as f32 * 1.4);
+                    if editing {
+                        let box_w =
+                            ((display.chars().count().max(2) as f32) * (*font_size as f32 * 0.65) + 16.0)
+                                .min(max_w);
+                        let lines = display.lines().count().max(1) as f32;
+                        let box_h = (lines * (*font_size as f32 * 1.35) + 8.0).min(max_h);
+                        let box_rect = edges(x - 4.0, y - 2.0, x + box_w, y + box_h);
+                        self.fill(box_rect, color(0x000000, 0.35));
+                        self.outline(box_rect, CYAN);
+                    }
+                    let text_rect = edges(x, y, x + max_w, y + max_h);
+                    self.brush.SetColor(&c);
+                    self.target().DrawText(
+                        &wide,
+                        &fmt,
+                        &text_rect,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
     }
 
     fn draw_selection(&self, views: &[Self], selection: Option<Rect>, show_handles: bool) {
@@ -199,7 +452,8 @@ impl View<'_> {
             }
         }
 
-        let anchor = views.iter()
+        let anchor = views
+            .iter()
             .position(|view| view.bounds.contains(selection.x, selection.y))
             .or_else(|| views.iter().position(|view| view.bounds.intersect(selection).is_some()));
         if anchor.is_some_and(|index| std::ptr::eq(self, &views[index])) {
@@ -207,33 +461,102 @@ impl View<'_> {
             let width = (text.chars().count() as f32 * 8.0 + 20.0).min(w);
             let height = 26.0_f32.min(h);
             let x = border.left.clamp(0.0, w - width);
-            let y = if border.top >= height + 6.0 { border.top - height - 6.0 } else { border.top + 6.0 };
+            let y = if border.top >= height + 6.0 {
+                border.top - height - 6.0
+            } else {
+                border.top + 6.0
+            };
             let y = y.clamp(0.0, h - height);
             let pill = edges(x, y, x + width, y + height);
             self.round(pill, 8.0, PANEL);
-            self.text(&text, pill, &self.label);
+            self.text(&text, pill, &self.label, WHITE);
         }
     }
 
-    fn draw_toolbar(&self, toolbar: &Toolbar, hovered: Option<ActionButton>) {
+    fn draw_toolbar(&self, toolbar: &Toolbar, state: &State<'_>, hovered: Option<ToolbarButton>) {
         self.round(self.local(toolbar.rect), 9.0, PANEL);
         for (button, bounds) in toolbar.buttons() {
             let area = self.local(bounds);
             if area.right - area.left < 10.0 || area.bottom - area.top < 10.0 {
                 continue;
             }
-            if hovered == Some(button) {
+            let is_active = matches!(
+                button,
+                ToolbarButton::Tool(tool) if state.active_tool == Some(tool)
+            );
+            let is_disabled = matches!(button, ToolbarButton::Undo if !state.can_undo())
+                || matches!(button, ToolbarButton::Redo if !state.can_redo());
+
+            if is_active {
                 self.round(
-                    edges(area.left + 3.0, area.top + 3.0, area.right - 3.0, area.bottom - 3.0),
-                    6.0, color(0x00B8FF, 0.24),
+                    edges(area.left + 3.0, area.top + 4.0, area.right - 3.0, area.bottom - 4.0),
+                    6.0,
+                    color(0x00B8FF, 0.38),
+                );
+            } else if hovered == Some(button) && !is_disabled {
+                self.round(
+                    edges(area.left + 3.0, area.top + 4.0, area.right - 3.0, area.bottom - 4.0),
+                    6.0,
+                    color(0x00B8FF, 0.22),
                 );
             }
+
             let text = match button {
-                ActionButton::Copy => "Copy [Enter]",
-                ActionButton::Save => "Save [Ctrl+S]",
-                ActionButton::Cancel => "Cancel [Esc]",
+                ToolbarButton::Tool(AnnotationTool::Rect) => "Rect",
+                ToolbarButton::Tool(AnnotationTool::Arrow) => "Arrow",
+                ToolbarButton::Tool(AnnotationTool::Brush) => "Brush",
+                ToolbarButton::Tool(AnnotationTool::Mosaic) => "Mosaic",
+                ToolbarButton::Tool(AnnotationTool::Text) => "Text",
+                ToolbarButton::Undo => "Undo",
+                ToolbarButton::Redo => "Redo",
+                ToolbarButton::Pin => "Pin",
+                ToolbarButton::Copy => "Copy",
+                ToolbarButton::Save => "Save",
+                ToolbarButton::Cancel => "Esc",
             };
-            self.text(text, area, &self.label);
+            let fg = if is_disabled {
+                MUTED
+            } else if is_active {
+                CYAN
+            } else {
+                WHITE
+            };
+            self.text(text, area, &self.label, fg);
+        }
+    }
+
+    fn draw_style_bar(&self, bar: &StyleBar, state: &State<'_>, hovered: Option<StyleButton>) {
+        self.round(self.local(bar.rect), 8.0, PANEL);
+        for (item, bounds) in bar.items() {
+            let area = self.local(bounds);
+            let cx = (area.left + area.right) * 0.5;
+            let cy = (area.top + area.bottom) * 0.5;
+            if hovered == Some(item) {
+                self.round(
+                    edges(area.left + 2.0, area.top + 3.0, area.right - 2.0, area.bottom - 3.0),
+                    5.0,
+                    color(0xFFFFFF, 0.14),
+                );
+            }
+            match item {
+                StyleButton::Size(size) => {
+                    let radius = match size {
+                        StrokeSize::Small => 3.0,
+                        StrokeSize::Medium => 5.0,
+                        StrokeSize::Large => 7.0,
+                    };
+                    let active = state.size == size;
+                    let fill = if active { CYAN } else { WHITE };
+                    self.circle(cx, cy, radius, fill);
+                }
+                StyleButton::Color(index) => {
+                    let swatch = to_d2d_color(Color::PALETTE[index]);
+                    if state.color_index == index {
+                        self.circle(cx, cy, 9.5, WHITE);
+                    }
+                    self.circle(cx, cy, 7.0, swatch);
+                }
+            }
         }
     }
 
@@ -253,17 +576,26 @@ impl View<'_> {
         self.fill(zoom, BLACK);
 
         let sample = Rect {
-            x: cursor.0.saturating_sub(5), y: cursor.1.saturating_sub(5), width: 11, height: 11,
+            x: cursor.0.saturating_sub(5),
+            y: cursor.1.saturating_sub(5),
+            width: 11,
+            height: 11,
         };
         for view in views {
             if let Some(clip) = view.bounds.intersect(sample) {
                 let src = view.local(clip);
                 let left = x + clip.x.abs_diff(sample.x) as f32 * ZOOM;
                 let top = y + clip.y.abs_diff(sample.y) as f32 * ZOOM;
-                let dest = edges(left, top, left + clip.width as f32 * ZOOM, top + clip.height as f32 * ZOOM);
+                let dest =
+                    edges(left, top, left + clip.width as f32 * ZOOM, top + clip.height as f32 * ZOOM);
                 unsafe {
-                    self.target().DrawBitmap(&view.bitmap, Some(&dest), 1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src));
+                    self.target().DrawBitmap(
+                        &view.bitmap,
+                        Some(&dest),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        Some(&src),
+                    );
                 }
             }
         }
@@ -284,8 +616,12 @@ impl View<'_> {
         let bgra = &self.pixels[offset..offset + 4];
         let strip = edges(x, y + SIZE, x + SIZE, y + SIZE + INFO);
         self.fill(strip, PANEL);
-        self.text(&format!("({}, {}) #{:02X}{:02X}{:02X}", cursor.0, cursor.1, bgra[2], bgra[1], bgra[0]),
-            strip, &self.loupe_label);
+        self.text(
+            &format!("({}, {}) #{:02X}{:02X}{:02X}", cursor.0, cursor.1, bgra[2], bgra[1], bgra[0]),
+            strip,
+            &self.loupe_label,
+            WHITE,
+        );
     }
 
     fn local(&self, rect: Rect) -> D2D_RECT_F {
@@ -294,8 +630,10 @@ impl View<'_> {
     }
 
     fn local_point(&self, (x, y): Point) -> (f32, f32) {
-        ((i64::from(x) - i64::from(self.bounds.x)) as f32,
-         (i64::from(y) - i64::from(self.bounds.y)) as f32)
+        (
+            (i64::from(x) - i64::from(self.bounds.x)) as f32,
+            (i64::from(y) - i64::from(self.bounds.y)) as f32,
+        )
     }
 
     fn outline(&self, rect: D2D_RECT_F, color: D2D1_COLOR_F) {
@@ -322,13 +660,230 @@ impl View<'_> {
         }
     }
 
-    fn text(&self, text: &str, rect: D2D_RECT_F, format: &IDWriteTextFormat) {
+    fn circle(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
+        let ellipse = D2D1_ELLIPSE {
+            point: pt(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&color);
+            self.target().FillEllipse(&ellipse, &self.brush);
+        }
+    }
+
+    fn text(&self, text: &str, rect: D2D_RECT_F, format: &IDWriteTextFormat, color: D2D1_COLOR_F) {
         let wide = text.encode_utf16().collect::<Vec<_>>();
         unsafe {
-            self.brush.SetColor(&WHITE);
-            self.target().DrawText(&wide, format, &rect, &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.brush.SetColor(&color);
+            self.target().DrawText(
+                &wide,
+                format,
+                &rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
+    }
+}
+
+fn sample_block_average(
+    views: &[View<'_>],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) -> Option<D2D1_COLOR_F> {
+    let mid_x = (i64::from(x0) + i64::from(x1)) / 2;
+    let mid_y = (i64::from(y0) + i64::from(y1)) / 2;
+    let view = views.iter().find(|v| v.bounds.contains(mid_x as i32, mid_y as i32))?;
+    let lx0 = (i64::from(x0) - i64::from(view.bounds.x)).max(0) as usize;
+    let ly0 = (i64::from(y0) - i64::from(view.bounds.y)).max(0) as usize;
+    let lx1 = (i64::from(x1) - i64::from(view.bounds.x)).min(view.bounds.width as i64) as usize;
+    let ly1 = (i64::from(y1) - i64::from(view.bounds.y)).min(view.bounds.height as i64) as usize;
+    if lx0 >= lx1 || ly0 >= ly1 {
+        return None;
+    }
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for y in ly0..ly1 {
+        let row = y * view.stride;
+        for x in lx0..lx1 {
+            let off = row + x * 4;
+            sum[0] += u64::from(view.pixels[off + 2]);
+            sum[1] += u64::from(view.pixels[off + 1]);
+            sum[2] += u64::from(view.pixels[off]);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(D2D1_COLOR_F {
+        r: (sum[0] as f32 / count as f32) / 255.0,
+        g: (sum[1] as f32 / count as f32) / 255.0,
+        b: (sum[2] as f32 / count as f32) / 255.0,
+        a: 1.0,
+    })
+}
+
+/// Bakes all annotations in exact Z-order onto an RGBA8 image.
+/// Non-text shapes use `capture-core`; text uses Direct2D + DirectWrite offscreen rendering
+/// so typography matches the live overlay pixel-for-pixel (including CJK/Unicode).
+pub(super) fn bake_annotations(
+    image: &mut CapturedImage,
+    region: Rect,
+    annotations: &[Annotation],
+) -> Result<(), OverlayError> {
+    let mut text_renderer: Option<OffscreenTextRenderer> = None;
+    for annotation in annotations {
+        if capture_core::apply_annotation(image, region, annotation)? {
+            continue;
+        }
+        if let Annotation::Text { origin, text, color, font_size } = annotation {
+            if text.is_empty() {
+                continue;
+            }
+            let renderer = match text_renderer.as_mut() {
+                Some(r) => r,
+                None => {
+                    text_renderer = Some(OffscreenTextRenderer::new(image.width, image.height)?);
+                    text_renderer.as_mut().unwrap()
+                }
+            };
+            renderer.blend_text(image, region, *origin, text, *color, *font_size)?;
+        }
+    }
+    Ok(())
+}
+
+struct OffscreenTextRenderer {
+    context: ID2D1DeviceContext,
+    write: IDWriteFactory,
+    target: ID2D1Bitmap1,
+    staging: ID2D1Bitmap1,
+    brush: ID2D1SolidColorBrush,
+    width: u32,
+    height: u32,
+}
+
+impl OffscreenTextRenderer {
+    fn new(width: u32, height: u32) -> Result<Self, OverlayError> {
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let d3d: ID3D11Device =
+                d3d.ok_or(OverlayError::InvalidCapture("D3D11 returned no device"))?;
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let d2d_factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d = d2d_factory.CreateDevice(&dxgi)?;
+            let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            context.SetDpi(96.0, 96.0);
+            context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+            let premul_props = |options: D2D1_BITMAP_OPTIONS| D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: options,
+                ..Default::default()
+            };
+            let size = D2D_SIZE_U { width, height };
+            let target = context.CreateBitmap(
+                size,
+                None,
+                0,
+                &premul_props(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+            )?;
+            let staging = context.CreateBitmap(
+                size,
+                None,
+                0,
+                &premul_props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+            )?;
+            context.SetTarget(&target);
+            let brush = context.cast::<ID2D1RenderTarget>()?.CreateSolidColorBrush(&WHITE, None)?;
+            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            Ok(Self { context, write, target, staging, brush, width, height })
+        }
+    }
+
+    fn blend_text(
+        &self,
+        image: &mut CapturedImage,
+        region: Rect,
+        origin: Point,
+        text: &str,
+        color: Color,
+        font_size: u32,
+    ) -> Result<(), OverlayError> {
+        let x = (i64::from(origin.0) - i64::from(region.x)) as f32;
+        let y = (i64::from(origin.1) - i64::from(region.y)) as f32;
+        let wide = text.encode_utf16().collect::<Vec<_>>();
+        let d2d_color = to_d2d_color(color);
+
+        unsafe {
+            let fmt = annotation_text_format(&self.write, font_size as f32)?;
+            self.context.BeginDraw();
+            let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+            self.context.Clear(Some(&clear));
+            self.brush.SetColor(&d2d_color);
+            let rect = edges(x, y, self.width as f32, self.height as f32);
+            self.context.DrawText(
+                &wide,
+                &fmt,
+                &rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.context.EndDraw(None, None)?;
+
+            self.staging.CopyFromBitmap(None, &self.target, None)?;
+            let mapped = self.staging.Map(D2D1_MAP_OPTIONS_READ)?;
+            let src_pitch = mapped.pitch as usize;
+            let src_base = mapped.bits;
+            for row in 0..self.height as usize {
+                let src_row = std::slice::from_raw_parts(src_base.add(row * src_pitch), self.width as usize * 4);
+                let dst_row = &mut image.pixels[row * image.stride..row * image.stride + self.width as usize * 4];
+                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    let a = u32::from(src[3]);
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    } else {
+                        let inv = 255 - a;
+                        dst[0] = (u32::from(src[2]) + (u32::from(dst[0]) * inv + 127) / 255).min(255) as u8;
+                        dst[1] = (u32::from(src[1]) + (u32::from(dst[1]) * inv + 127) / 255).min(255) as u8;
+                        dst[2] = (u32::from(src[0]) + (u32::from(dst[2]) * inv + 127) / 255).min(255) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            }
+            self.staging.Unmap()?;
+        }
+        Ok(())
     }
 }
 
@@ -338,8 +893,21 @@ fn flip(cursor: f32, extent: f32, size: f32) -> f32 {
     origin.clamp(0.0, extent - size)
 }
 
+fn pt(x: f32, y: f32) -> D2D_POINT_2F {
+    D2D_POINT_2F { x, y }
+}
+
 fn edges(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F { left, top, right, bottom }
+}
+
+fn to_d2d_color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: f32::from(c.r) / 255.0,
+        g: f32::from(c.g) / 255.0,
+        b: f32::from(c.b) / 255.0,
+        a: f32::from(c.a) / 255.0,
+    }
 }
 
 const fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
@@ -348,5 +916,39 @@ const fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
         g: ((rgb >> 8) & 255) as f32 / 255.0,
         b: (rgb & 255) as f32 / 255.0,
         a,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capture_core::ColorSpace;
+
+    #[test]
+    fn directwrite_text_baking_draws_non_zero_glyph_pixels() {
+        let region = Rect { x: 10, y: 20, width: 120, height: 48 };
+        let mut image = CapturedImage {
+            width: 120,
+            height: 48,
+            stride: 120 * 4,
+            format: PixelFormat::Rgba8,
+            color_space: ColorSpace::Srgb,
+            icc_profile: None,
+            sdr_white_level_nits: None,
+            pixels: vec![0, 0, 0, 255].repeat(120 * 48),
+        };
+        let annotations = [Annotation::Text {
+            origin: (16, 24),
+            text: "Capture".to_owned(),
+            color: Color::RED,
+            font_size: 24,
+        }];
+        bake_annotations(&mut image, region, &annotations).unwrap();
+        let lit = image
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| px[0] > 40)
+            .count();
+        assert!(lit > 20, "expected DirectWrite text to paint red glyph pixels, got {lit}");
     }
 }

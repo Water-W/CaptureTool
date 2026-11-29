@@ -1,6 +1,8 @@
+mod pin;
 mod render;
 
 use std::cell::Cell;
+use std::path::PathBuf;
 
 use ::windows::core::{w, Error, PCWSTR};
 use ::windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -10,19 +12,35 @@ use ::windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use ::windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN,
     VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::*;
-use capture_core::Rect;
+use capture_core::{Annotation, CapturedImage, Rect};
 
-use crate::state::{hit_handle, Key, OverlayPhase, Point, ResizeHandle, State};
+use crate::state::{hit_handle, AnnotationTool, Key, OverlayPhase, Point, ResizeHandle, State};
 use crate::{OverlayError, OverlayOutcome, OverlayRequest};
 use render::{Graphics, View};
 
 const CLASS: PCWSTR = w!("CaptureToolOverlay");
 const CLOSE_OVERLAY: u32 = WM_APP + 1;
 const CAPTURE_LOST: u32 = WM_APP + 2;
+
+pub(super) fn bake_annotations(
+    image: &mut CapturedImage,
+    region: Rect,
+    annotations: &[Annotation],
+) -> Result<(), OverlayError> {
+    render::bake_annotations(image, region, annotations)
+}
+
+pub(super) fn run_pin_window(
+    image: CapturedImage,
+    origin: (i32, i32),
+    save_dir: Option<PathBuf>,
+) -> Result<(), OverlayError> {
+    pin::run(image, origin, save_dir)
+}
 
 pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, OverlayError> {
     if request.captures.is_empty() {
@@ -31,7 +49,9 @@ pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, Overla
     let monitors = request.captures.iter().map(|capture| capture.monitor.rect).collect::<Vec<_>>();
     if request.captures.iter().any(|capture| {
         let rect = capture.monitor.rect;
-        rect.is_empty() || rect.width > i32::MAX as u32 || rect.height > i32::MAX as u32
+        rect.is_empty()
+            || rect.width > i32::MAX as u32
+            || rect.height > i32::MAX as u32
             || (rect.width, rect.height) != (capture.image.width, capture.image.height)
     }) {
         return Err(OverlayError::InvalidCapture("capture dimensions do not match monitor geometry"));
@@ -52,8 +72,16 @@ pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, Overla
         views.push(graphics.view(window.0, capture)?);
         windows.push(window);
     }
-    let focused = monitors.iter().position(|monitor| monitor.contains(cursor.x, cursor.y))
-        .unwrap_or_else(|| request.captures.iter().position(|capture| capture.monitor.is_primary).unwrap_or(0));
+    let focused = monitors
+        .iter()
+        .position(|monitor| monitor.contains(cursor.x, cursor.y))
+        .unwrap_or_else(|| {
+            request
+                .captures
+                .iter()
+                .position(|capture| capture.monitor.is_primary)
+                .unwrap_or(0)
+        });
     unsafe {
         for window in &windows {
             let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
@@ -84,9 +112,21 @@ fn desktop_bounds(monitors: &[Rect]) -> Result<Rect, OverlayError> {
 fn redraw(views: &[View<'_>], state: &State<'_>) -> Result<(), OverlayError> {
     let selection = state.selection();
     let toolbar = state.toolbar();
+    let style_bar = state.style_bar();
     let toolbar_hit = state.toolbar_hit();
+    let style_hit = state.style_hit();
+    let active_ann = state.active_annotation();
     for view in views {
-        view.draw(views, state, selection, toolbar.as_ref(), toolbar_hit)?;
+        view.draw(
+            views,
+            state,
+            selection,
+            active_ann.as_ref(),
+            toolbar.as_ref(),
+            style_bar.as_ref(),
+            toolbar_hit,
+            style_hit,
+        )?;
     }
     Ok(())
 }
@@ -98,6 +138,7 @@ fn message_loop(
     cursor_shape: &Cell<PCWSTR>,
 ) -> Result<OverlayOutcome, OverlayError> {
     let mut msg = MSG::default();
+    let mut high_surrogate: Option<u16> = None;
     loop {
         match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
             -1 => return Err(Error::from_win32().into()),
@@ -122,6 +163,7 @@ fn message_loop(
                 None
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                high_surrogate = None;
                 let outcome = state.left_down(point, msg.message == WM_LBUTTONDBLCLK);
                 if outcome.is_none() && state.is_dragging() {
                     unsafe { SetCapture(msg.hwnd) };
@@ -137,25 +179,52 @@ fn message_loop(
                 None
             }
             WM_RBUTTONUP => {
+                high_surrogate = None;
                 state.mouse_move(point);
                 cancel(state)
             }
             WM_KEYDOWN => {
-                let Some(key) = key_for(msg.wParam.0 as i32) else {
+                let editing = state.is_editing_text();
+                let vk = msg.wParam.0 as i32;
+                if let Some(key) = key_for(vk, editing) {
+                    if matches!(key, Key::Escape) {
+                        // Holding Escape is one press for multi-step cancellation.
+                        if msg.lParam.0 & (1 << 30) != 0 {
+                            continue;
+                        }
+                        high_surrogate = None;
+                        cancel(state)
+                    } else {
+                        state.key(key, pressed(VK_SHIFT.0 as i32))
+                    }
+                } else {
                     dispatch(&msg);
                     continue;
-                };
-                if matches!(key, Key::Escape) {
-                    // Holding Escape is one press for the two-step cancellation.
-                    if msg.lParam.0 & (1 << 30) != 0 {
-                        continue;
-                    }
-                    cancel(state)
-                } else {
-                    state.key(key, pressed(VK_SHIFT.0 as i32))
                 }
             }
-            CAPTURE_LOST if state.is_dragging() && unsafe { GetCapture().is_invalid() } => state.cancel(),
+            WM_CHAR if state.is_editing_text() => {
+                let unit = msg.wParam.0 as u16;
+                if (0xD800..=0xDBFF).contains(&unit) {
+                    high_surrogate = Some(unit);
+                    continue;
+                }
+                let ch = if let Some(high) = high_surrogate.take() {
+                    if (0xDC00..=0xDFFF).contains(&unit) {
+                        char::decode_utf16([high, unit]).next().and_then(Result::ok)
+                    } else {
+                        char::from_u32(u32::from(unit))
+                    }
+                } else {
+                    char::from_u32(u32::from(unit))
+                };
+                if !ch.is_some_and(|c| state.push_char(c)) {
+                    continue;
+                }
+                None
+            }
+            CAPTURE_LOST if state.is_dragging() && unsafe { GetCapture().is_invalid() } => {
+                state.cancel()
+            }
             WM_CLOSE | CLOSE_OVERLAY => return Ok(OverlayOutcome::Cancelled),
             WM_PAINT => {
                 dispatch(&msg);
@@ -194,26 +263,57 @@ fn pressed(vk: i32) -> bool {
     (unsafe { GetKeyState(vk) }) < 0
 }
 
-fn key_for(vk: i32) -> Option<Key> {
-    let key = match vk as u16 {
-        vk if vk == VK_ESCAPE.0 => Key::Escape,
-        vk if vk == VK_RETURN.0 => Key::Enter,
-        vk if vk == VK_LEFT.0 => Key::Arrow(-1, 0),
-        vk if vk == VK_RIGHT.0 => Key::Arrow(1, 0),
-        vk if vk == VK_UP.0 => Key::Arrow(0, -1),
-        vk if vk == VK_DOWN.0 => Key::Arrow(0, 1),
-        0x43 if pressed(VK_CONTROL.0 as i32) => Key::Copy,
-        0x53 if pressed(VK_CONTROL.0 as i32) => Key::Save,
+fn key_for(vk: i32, editing_text: bool) -> Option<Key> {
+    let ctrl = pressed(VK_CONTROL.0 as i32);
+    let shift = pressed(VK_SHIFT.0 as i32);
+    let vk = vk as u16;
+    if editing_text {
+        return match vk {
+            v if v == VK_ESCAPE.0 => Some(Key::Escape),
+            v if v == VK_RETURN.0 => Some(Key::Enter),
+            v if v == VK_BACK.0 => Some(Key::Backspace),
+            _ => None,
+        };
+    }
+    let key = match vk {
+        v if v == VK_ESCAPE.0 => Key::Escape,
+        v if v == VK_RETURN.0 => Key::Enter,
+        v if v == VK_BACK.0 => Key::Backspace,
+        v if v == VK_LEFT.0 => Key::Arrow(-1, 0),
+        v if v == VK_RIGHT.0 => Key::Arrow(1, 0),
+        v if v == VK_UP.0 => Key::Arrow(0, -1),
+        v if v == VK_DOWN.0 => Key::Arrow(0, 1),
+        0x43 if ctrl => Key::Copy,
+        0x53 if ctrl => Key::Save,
+        0x50 => Key::Pin,
+        0x5A if ctrl && shift => Key::Redo,
+        0x5A if ctrl => Key::Undo,
+        0x59 if ctrl => Key::Redo,
+        0x31 | 0x52 if !ctrl => Key::Tool(AnnotationTool::Rect),
+        0x32 | 0x41 if !ctrl => Key::Tool(AnnotationTool::Arrow),
+        0x33 | 0x42 if !ctrl => Key::Tool(AnnotationTool::Brush),
+        0x34 | 0x4D if !ctrl => Key::Tool(AnnotationTool::Mosaic),
+        0x35 | 0x54 if !ctrl => Key::Tool(AnnotationTool::Text),
         _ => return None,
     };
     Some(key)
 }
 
 fn update_cursor(state: &State<'_>, cursor_shape: &Cell<PCWSTR>) {
-    let shape = match state.phase {
-        OverlayPhase::Resizing { handle, .. } => resize_cursor(handle),
+    let shape = match &state.phase {
+        OverlayPhase::Resizing { handle, .. } => resize_cursor(*handle),
         OverlayPhase::Moving { .. } => IDC_SIZEALL,
-        OverlayPhase::Selected { rect } => selected_cursor(state, rect, state.cursor),
+        OverlayPhase::Drawing { .. } => IDC_CROSS,
+        OverlayPhase::EditingText { selection, .. } => {
+            if state.toolbar_hit().is_some() || state.style_hit().is_some() {
+                IDC_HAND
+            } else if selection.contains(state.cursor.0, state.cursor.1) {
+                IDC_IBEAM
+            } else {
+                IDC_ARROW
+            }
+        }
+        OverlayPhase::Selected { rect } => selected_cursor(state, *rect, state.cursor),
         _ => IDC_CROSS,
     };
     cursor_shape.set(shape);
@@ -221,8 +321,18 @@ fn update_cursor(state: &State<'_>, cursor_shape: &Cell<PCWSTR>) {
 }
 
 fn selected_cursor(state: &State<'_>, rect: Rect, point: Point) -> PCWSTR {
-    if state.toolbar_hit().is_some() {
+    if state.toolbar_hit().is_some() || state.style_hit().is_some() {
         IDC_HAND
+    } else if let Some(tool) = state.active_tool {
+        if rect.contains(point.0, point.1) {
+            if tool == AnnotationTool::Text {
+                IDC_IBEAM
+            } else {
+                IDC_CROSS
+            }
+        } else {
+            IDC_ARROW
+        }
     } else if let Some(handle) = hit_handle(rect, point) {
         resize_cursor(handle)
     } else if rect.contains(point.0, point.1) {
@@ -275,10 +385,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     }
 }
 
-struct ThreadDpi(DPI_AWARENESS_CONTEXT);
+pub(super) struct ThreadDpi(DPI_AWARENESS_CONTEXT);
 
 impl ThreadDpi {
-    fn per_monitor() -> Result<Self, OverlayError> {
+    pub(super) fn per_monitor() -> Result<Self, OverlayError> {
         let previous = unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         };
@@ -326,9 +436,18 @@ impl Window {
     fn create(class: &WindowClass, bounds: Rect, cursor: &Cell<PCWSTR>) -> Result<Self, OverlayError> {
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("CaptureTool Selection"),
-                WS_POPUP, bounds.x, bounds.y, bounds.width as i32, bounds.height as i32,
-                None, None, class.0, None,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                CLASS,
+                w!("CaptureTool Selection"),
+                WS_POPUP,
+                bounds.x,
+                bounds.y,
+                bounds.width as i32,
+                bounds.height as i32,
+                None,
+                None,
+                class.0,
+                None,
             )?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (cursor as *const Cell<PCWSTR>) as isize);
             Ok(Self(hwnd))

@@ -191,7 +191,7 @@ fn run_resident() -> Result<(), Box<dyn Error>> {
 #[cfg(windows)]
 fn run_capture_now() -> Result<(), Box<dyn Error>> {
     capture_platform::enable_high_dpi_awareness()?;
-    capture_now::run(&mut ScreenCapturer::new()?)
+    capture_now::run(&mut ScreenCapturer::new()?, true)
 }
 
 #[cfg(not(windows))]
