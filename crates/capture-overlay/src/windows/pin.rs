@@ -16,6 +16,7 @@ use ::windows::Win32::UI::Input::KeyboardAndMouse::{
 use ::windows::Win32::UI::WindowsAndMessaging::*;
 use capture_core::{CapturedImage, PngEncodeMode};
 
+use crate::i18n::Lang;
 use crate::windows::render::bgra_pixels;
 use crate::windows::ThreadDpi;
 use crate::OverlayError;
@@ -273,16 +274,23 @@ fn save_pinned(image: &CapturedImage, save_dir: Option<&PathBuf>) -> Result<Path
 }
 
 fn context_menu(hwnd: HWND) -> ::windows::core::Result<usize> {
+    let lang = Lang::detect();
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let copy = wide(lang.pin_copy());
+    let save = wide(lang.pin_save());
+    let reset_size = wide(lang.pin_reset_size());
+    let reset_opacity = wide(lang.pin_reset_opacity());
+    let close = wide(lang.pin_close());
     let menu = MenuGuard(unsafe { CreatePopupMenu()? });
     let mut cursor = POINT::default();
     unsafe {
-        AppendMenuW(menu.0, MF_STRING, MENU_COPY, w!("Copy Image (Ctrl+C)"))?;
-        AppendMenuW(menu.0, MF_STRING, MENU_SAVE, w!("Save PNG (Ctrl+S)"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_COPY, PCWSTR(copy.as_ptr()))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_SAVE, PCWSTR(save.as_ptr()))?;
         AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu.0, MF_STRING, MENU_RESET_SIZE, w!("Reset Size (100%)"))?;
-        AppendMenuW(menu.0, MF_STRING, MENU_RESET_OPACITY, w!("Reset Opacity (100%)"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_RESET_SIZE, PCWSTR(reset_size.as_ptr()))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_RESET_OPACITY, PCWSTR(reset_opacity.as_ptr()))?;
         AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu.0, MF_STRING, MENU_CLOSE, w!("Close (Esc)"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_CLOSE, PCWSTR(close.as_ptr()))?;
         GetCursorPos(&mut cursor)?;
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenu(

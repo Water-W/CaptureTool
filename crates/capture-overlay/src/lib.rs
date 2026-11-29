@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use capture_core::{Annotation, CapturedImage, Rect};
 use capture_platform::{MonitorCapture, WindowInfo};
 
+pub mod i18n;
 #[cfg(any(windows, test))]
 mod state;
 #[cfg(not(windows))]

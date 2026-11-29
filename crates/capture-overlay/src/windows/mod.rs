@@ -1,5 +1,6 @@
 mod pin;
 mod render;
+mod uia;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -92,7 +93,7 @@ pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, Overla
     }
     redraw(&views, &state)?;
     update_cursor(&state, &cursor_shape);
-    let result = message_loop(&windows, &views, &mut state, &cursor_shape);
+    let result = message_loop(&windows, &views, request.windows, bounds, &mut state, &cursor_shape);
     if state.is_dragging() {
         unsafe { let _ = ReleaseCapture(); }
     }
@@ -134,6 +135,8 @@ fn redraw(views: &[View<'_>], state: &State<'_>) -> Result<(), OverlayError> {
 fn message_loop(
     windows: &[Window],
     views: &[View<'_>],
+    desktop_windows: &[capture_platform::WindowInfo],
+    desktop_bounds: Rect,
     state: &mut State<'_>,
     cursor_shape: &Cell<PCWSTR>,
 ) -> Result<OverlayOutcome, OverlayError> {
@@ -178,10 +181,30 @@ fn message_loop(
                 }
                 None
             }
+            WM_RBUTTONDOWN => {
+                high_surrogate = None;
+                state.right_down(point);
+                if state.is_dragging() {
+                    unsafe { SetCapture(msg.hwnd) };
+                }
+                None
+            }
             WM_RBUTTONUP => {
                 high_surrogate = None;
-                state.mouse_move(point);
-                cancel(state)
+                let was_dragging = state.is_dragging();
+                if was_dragging {
+                    unsafe { let _ = ReleaseCapture(); }
+                }
+                state.right_up(point, |pts, aabb| {
+                    resolve_lasso_snap(pts, aabb, desktop_windows, views, desktop_bounds)
+                })
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((msg.wParam.0 >> 16) as i16) as i32;
+                if !state.cycle_snap(if delta > 0 { -1 } else { 1 }) {
+                    continue;
+                }
+                None
             }
             WM_KEYDOWN => {
                 let editing = state.is_editing_text();
@@ -241,6 +264,55 @@ fn message_loop(
         update_cursor(state, cursor_shape);
         redraw(views, state)?;
     }
+}
+
+fn resolve_lasso_snap(
+    points: &[Point],
+    aabb: Rect,
+    windows: &[capture_platform::WindowInfo],
+    views: &[View<'_>],
+    desktop_bounds: Rect,
+) -> Vec<Rect> {
+    let mut candidates = Vec::new();
+    let uia_rects = uia::snap_candidates_uia(aabb, windows, desktop_bounds);
+
+    let center = (
+        aabb.x + (aabb.width / 2) as i32,
+        aabb.y + (aabb.height / 2) as i32,
+    );
+    let pixel_snap = views
+        .iter()
+        .find(|v| v.contains_point(center))
+        .and_then(|v| v.snap_lasso(points));
+
+    // Prefer the tighter match between visual card/edge snap and UIA semantic match
+    // so broad Chromium/game containers do not shadow exact visual card bounds.
+    match (uia_rects.first().copied(), pixel_snap) {
+        (Some(first_uia), Some(px)) => {
+            let uia_area = u64::from(first_uia.width) * u64::from(first_uia.height);
+            let px_area = u64::from(px.width) * u64::from(px.height);
+            if px_area > 0 && uia_area > px_area.saturating_mul(14) / 10 {
+                candidates.push(px);
+                if px != first_uia {
+                    candidates.push(first_uia);
+                }
+            } else {
+                candidates.push(first_uia);
+                if px != first_uia {
+                    candidates.push(px);
+                }
+            }
+        }
+        (Some(first_uia), None) => candidates.push(first_uia),
+        (None, Some(px)) => candidates.push(px),
+        (None, None) => {}
+    }
+    for rect in uia_rects.into_iter().skip(1) {
+        if !candidates.contains(&rect) {
+            candidates.push(rect);
+        }
+    }
+    candidates
 }
 
 fn cancel(state: &mut State<'_>) -> Option<OverlayOutcome> {

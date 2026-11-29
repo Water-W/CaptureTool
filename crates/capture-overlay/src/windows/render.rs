@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use ::windows::core::{w, Interface};
+use ::windows::core::{Interface, PCWSTR};
 use ::windows::Win32::Foundation::{HMODULE, HWND};
 use ::windows::Win32::Graphics::Direct2D::Common::*;
 use ::windows::Win32::Graphics::Direct2D::*;
@@ -9,8 +9,10 @@ use ::windows::Win32::Graphics::Direct3D11::*;
 use ::windows::Win32::Graphics::DirectWrite::*;
 use ::windows::Win32::Graphics::Dxgi::Common::*;
 use ::windows::Win32::Graphics::Dxgi::*;
-use capture_core::{arrow_geometry, Annotation, CapturedImage, Color, PixelFormat, Rect};
+use capture_core::{arrow_geometry, snap_lasso_bgra, Annotation, CapturedImage, Color, PixelFormat, Rect};
 use capture_platform::MonitorCapture;
+
+use crate::i18n::Lang;
 
 use crate::state::{
     handles, AnnotationTool, OverlayPhase, Point, State, StrokeSize, StyleBar, StyleButton,
@@ -26,6 +28,7 @@ const DIM: D2D1_COLOR_F = color(0x000000, 0.48);
 const BLACK: D2D1_COLOR_F = color(0x000000, 1.0);
 
 pub(super) struct Graphics {
+    lang: Lang,
     d3d: ID3D11Device,
     d2d_factory: ID2D1Factory1,
     d2d: ID2D1Device,
@@ -38,6 +41,7 @@ pub(super) struct Graphics {
 
 impl Graphics {
     pub fn new() -> Result<Self, OverlayError> {
+        let lang = Lang::detect();
         unsafe {
             let mut d3d = None;
             D3D11CreateDevice(
@@ -59,8 +63,8 @@ impl Graphics {
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = d2d_factory.CreateDevice(&dxgi)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let label = text_format(&write, 12.5)?;
-            let loupe_label = text_format(&write, 11.0)?;
+            let label = text_format(&write, 12.5, lang)?;
+            let loupe_label = text_format(&write, 11.0, lang)?;
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
@@ -68,7 +72,7 @@ impl Graphics {
                 ..Default::default()
             };
             let round_stroke = d2d_factory.CreateStrokeStyle(&stroke_props, None)?;
-            Ok(Self { d3d, d2d_factory, d2d, factory, write, label, loupe_label, round_stroke })
+            Ok(Self { lang, d3d, d2d_factory, d2d, factory, write, label, loupe_label, round_stroke })
         }
     }
 
@@ -111,6 +115,7 @@ impl Graphics {
             )?;
             let brush = context.cast::<ID2D1RenderTarget>()?.CreateSolidColorBrush(&WHITE, None)?;
             Ok(View {
+                lang: self.lang,
                 bounds,
                 d2d_factory: self.d2d_factory.clone(),
                 write: self.write.clone(),
@@ -159,15 +164,21 @@ fn bitmap_properties(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
     }
 }
 
-unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> ::windows::core::Result<IDWriteTextFormat> {
+unsafe fn text_format(
+    factory: &IDWriteFactory,
+    size: f32,
+    lang: Lang,
+) -> ::windows::core::Result<IDWriteTextFormat> {
+    let font: Vec<u16> = lang.ui_font().encode_utf16().chain(Some(0)).collect();
+    let locale: Vec<u16> = lang.locale().encode_utf16().chain(Some(0)).collect();
     let format = factory.CreateTextFormat(
-        w!("Segoe UI"),
+        PCWSTR(font.as_ptr()),
         None,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
         size,
-        w!("en-us"),
+        PCWSTR(locale.as_ptr()),
     )?;
     format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
     format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -178,15 +189,18 @@ unsafe fn text_format(factory: &IDWriteFactory, size: f32) -> ::windows::core::R
 unsafe fn annotation_text_format(
     factory: &IDWriteFactory,
     size: f32,
+    lang: Lang,
 ) -> ::windows::core::Result<IDWriteTextFormat> {
+    let font: Vec<u16> = lang.ui_font().encode_utf16().chain(Some(0)).collect();
+    let locale: Vec<u16> = lang.locale().encode_utf16().chain(Some(0)).collect();
     let format = factory.CreateTextFormat(
-        w!("Segoe UI"),
+        PCWSTR(font.as_ptr()),
         None,
         DWRITE_FONT_WEIGHT_SEMI_BOLD,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
         size,
-        w!("en-us"),
+        PCWSTR(locale.as_ptr()),
     )?;
     format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
     format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
@@ -195,6 +209,7 @@ unsafe fn annotation_text_format(
 }
 
 pub(super) struct View<'a> {
+    lang: Lang,
     bounds: Rect,
     d2d_factory: ID2D1Factory1,
     write: IDWriteFactory,
@@ -210,6 +225,21 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
+    pub fn contains_point(&self, point: Point) -> bool {
+        self.bounds.contains(point.0, point.1)
+    }
+
+    pub fn snap_lasso(&self, points: &[Point]) -> Option<Rect> {
+        snap_lasso_bgra(
+            &self.pixels,
+            self.bounds.width,
+            self.bounds.height,
+            self.stride,
+            (self.bounds.x, self.bounds.y),
+            points,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -251,7 +281,11 @@ impl View<'_> {
 
             let show_handles =
                 matches!(state.phase, OverlayPhase::Selected { .. }) && state.active_tool.is_none();
-            self.draw_selection(views, selection, show_handles);
+            self.draw_selection(views, state, selection, show_handles);
+
+            if let OverlayPhase::Lasso { points, moved: true, .. } = &state.phase {
+                self.draw_lasso(points);
+            }
 
             if let Some(toolbar) = toolbar.filter(|bar| self.bounds.intersect(bar.rect).is_some()) {
                 self.draw_toolbar(toolbar, state, hovered);
@@ -389,7 +423,7 @@ impl View<'_> {
                 let wide = display.encode_utf16().collect::<Vec<_>>();
                 let c = to_d2d_color(*text_color);
                 unsafe {
-                    let Ok(fmt) = annotation_text_format(&self.write, *font_size as f32) else {
+                    let Ok(fmt) = annotation_text_format(&self.write, *font_size as f32, self.lang) else {
                         return;
                     };
                     let max_w = (self.bounds.width as f32 - x).max(16.0);
@@ -419,7 +453,43 @@ impl View<'_> {
         }
     }
 
-    fn draw_selection(&self, views: &[Self], selection: Option<Rect>, show_handles: bool) {
+    fn draw_lasso(&self, points: &[Point]) {
+        if points.len() < 2 {
+            return;
+        }
+        let glow = color(0x00B8FF, 0.28);
+        unsafe {
+            self.brush.SetColor(&glow);
+            for pair in points.windows(2) {
+                let a = self.local_point(pair[0]);
+                let b = self.local_point(pair[1]);
+                self.target().DrawLine(pt(a.0, a.1), pt(b.0, b.1), &self.brush, 8.0, &self.round_stroke);
+            }
+            self.brush.SetColor(&CYAN);
+            for pair in points.windows(2) {
+                let a = self.local_point(pair[0]);
+                let b = self.local_point(pair[1]);
+                self.target().DrawLine(pt(a.0, a.1), pt(b.0, b.1), &self.brush, 2.5, &self.round_stroke);
+            }
+        }
+        if let Some(&last) = points.last() {
+            if self.bounds.contains(last.0, last.1) {
+                let hint = self.lang.lasso_hint();
+                let w = self.bounds.width as f32;
+                let h = self.bounds.height as f32;
+                let pill_w = estimate_text_width(hint, 12.5).min(w);
+                let pill_h = 28.0_f32.min(h);
+                let (cx, cy) = self.local_point(last);
+                let x = (cx + 16.0).clamp(6.0, (w - pill_w - 6.0).max(0.0));
+                let y = (cy - pill_h - 12.0).clamp(6.0, (h - pill_h - 6.0).max(0.0));
+                let pill = edges(x, y, x + pill_w, y + pill_h);
+                self.round(pill, 8.0, PANEL);
+                self.text(hint, pill, &self.label, CYAN);
+            }
+        }
+    }
+
+    fn draw_selection(&self, views: &[Self], state: &State<'_>, selection: Option<Rect>, show_handles: bool) {
         let w = self.bounds.width as f32;
         let h = self.bounds.height as f32;
         let Some(selection) = selection else {
@@ -457,8 +527,12 @@ impl View<'_> {
             .position(|view| view.bounds.contains(selection.x, selection.y))
             .or_else(|| views.iter().position(|view| view.bounds.intersect(selection).is_some()));
         if anchor.is_some_and(|index| std::ptr::eq(self, &views[index])) {
-            let text = format!("{} \u{00D7} {}", selection.width, selection.height);
-            let width = (text.chars().count() as f32 * 8.0 + 20.0).min(w);
+            let text = if state.has_snap_cycle() {
+                format!("{} \u{00D7} {}  ·  {}", selection.width, selection.height, self.lang.cycle_hint())
+            } else {
+                format!("{} \u{00D7} {}", selection.width, selection.height)
+            };
+            let width = estimate_text_width(&text, 12.5).min(w);
             let height = 26.0_f32.min(h);
             let x = border.left.clamp(0.0, w - width);
             let y = if border.top >= height + 6.0 {
@@ -502,17 +576,17 @@ impl View<'_> {
             }
 
             let text = match button {
-                ToolbarButton::Tool(AnnotationTool::Rect) => "Rect",
-                ToolbarButton::Tool(AnnotationTool::Arrow) => "Arrow",
-                ToolbarButton::Tool(AnnotationTool::Brush) => "Brush",
-                ToolbarButton::Tool(AnnotationTool::Mosaic) => "Mosaic",
-                ToolbarButton::Tool(AnnotationTool::Text) => "Text",
-                ToolbarButton::Undo => "Undo",
-                ToolbarButton::Redo => "Redo",
-                ToolbarButton::Pin => "Pin",
-                ToolbarButton::Copy => "Copy",
-                ToolbarButton::Save => "Save",
-                ToolbarButton::Cancel => "Esc",
+                ToolbarButton::Tool(AnnotationTool::Rect) => self.lang.tool_rect(),
+                ToolbarButton::Tool(AnnotationTool::Arrow) => self.lang.tool_arrow(),
+                ToolbarButton::Tool(AnnotationTool::Brush) => self.lang.tool_brush(),
+                ToolbarButton::Tool(AnnotationTool::Mosaic) => self.lang.tool_mosaic(),
+                ToolbarButton::Tool(AnnotationTool::Text) => self.lang.tool_text(),
+                ToolbarButton::Undo => self.lang.undo(),
+                ToolbarButton::Redo => self.lang.redo(),
+                ToolbarButton::Pin => self.lang.pin(),
+                ToolbarButton::Copy => self.lang.copy(),
+                ToolbarButton::Save => self.lang.save(),
+                ToolbarButton::Cancel => self.lang.cancel(),
             };
             let fg = if is_disabled {
                 MUTED
@@ -837,9 +911,10 @@ impl OffscreenTextRenderer {
         let y = (i64::from(origin.1) - i64::from(region.y)) as f32;
         let wide = text.encode_utf16().collect::<Vec<_>>();
         let d2d_color = to_d2d_color(color);
+        let lang = Lang::detect();
 
         unsafe {
-            let fmt = annotation_text_format(&self.write, font_size as f32)?;
+            let fmt = annotation_text_format(&self.write, font_size as f32, lang)?;
             self.context.BeginDraw();
             let clear = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
             self.context.Clear(Some(&clear));
@@ -885,6 +960,14 @@ impl OffscreenTextRenderer {
         }
         Ok(())
     }
+}
+
+fn estimate_text_width(text: &str, size: f32) -> f32 {
+    let units: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.62 } else { 1.1 })
+        .sum();
+    units * size + 22.0
 }
 
 fn flip(cursor: f32, extent: f32, size: f32) -> f32 {

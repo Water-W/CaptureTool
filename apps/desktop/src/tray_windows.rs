@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::error::Error;
 use std::os::windows::ffi::OsStrExt;
 
+use capture_overlay::i18n::Lang;
 use capture_platform::ScreenCapturer;
 use windows::core::{w, Error as WinError, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -83,14 +84,29 @@ fn capture(capturer: &mut ScreenCapturer, capturing: &Cell<bool>) {
 }
 
 fn menu(hwnd: HWND, hotkey: &str) -> windows::core::Result<usize> {
+    let lang = Lang::detect();
     let menu = Menu(unsafe { CreatePopupMenu()? });
-    let label = format!("Capture Screen ({hotkey})").encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let (capture_text, folder_text, quit_text) = match lang {
+        Lang::Zh => (
+            format!("截图 ({hotkey})"),
+            "打开截图文件夹",
+            "退出 CaptureTool",
+        ),
+        Lang::En => (
+            format!("Capture Screen ({hotkey})"),
+            "Open Screenshots Folder",
+            "Quit CaptureTool",
+        ),
+    };
+    let label = capture_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let folder = folder_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let quit = quit_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut cursor = POINT::default();
     unsafe {
         AppendMenuW(menu.0, MF_STRING, MENU_CAPTURE, PCWSTR(label.as_ptr()))?;
-        AppendMenuW(menu.0, MF_STRING, MENU_FOLDER, w!("Open Screenshots Folder"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_FOLDER, PCWSTR(folder.as_ptr()))?;
         AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(menu.0, MF_STRING, MENU_QUIT, w!("Quit CaptureTool"))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_QUIT, PCWSTR(quit.as_ptr()))?;
         GetCursorPos(&mut cursor)?;
         let _ = SetForegroundWindow(hwnd);
         let command = TrackPopupMenu(
@@ -234,7 +250,11 @@ impl TrayIcon {
             hIcon: icon.0,
             ..Default::default()
         };
-        for (target, value) in data.szTip.iter_mut().zip(format!("CaptureTool ({hotkey})").encode_utf16()) {
+        let tip = match Lang::detect() {
+            Lang::Zh => format!("CaptureTool 截图工具 ({hotkey})"),
+            Lang::En => format!("CaptureTool ({hotkey})"),
+        };
+        for (target, value) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *target = value;
         }
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {

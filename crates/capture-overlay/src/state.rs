@@ -66,6 +66,12 @@ pub(super) enum OverlayPhase {
         origin: Point,
         text: String,
     },
+    Lasso {
+        anchor: Point,
+        points: Vec<Point>,
+        moved: bool,
+        was_hovering: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +285,8 @@ pub(super) struct State<'a> {
     pub size: StrokeSize,
     pub annotations: Vec<Annotation>,
     redo_stack: Vec<Annotation>,
+    snap_candidates: Vec<Rect>,
+    snap_index: usize,
     bounds: Rect,
     monitors: &'a [Rect],
     windows: &'a [WindowInfo],
@@ -295,11 +303,33 @@ impl<'a> State<'a> {
             size: StrokeSize::Medium,
             annotations: Vec::new(),
             redo_stack: Vec::new(),
+            snap_candidates: Vec::new(),
+            snap_index: 0,
             bounds,
             monitors,
             windows,
             anchor_snap: None,
         }
+    }
+
+    pub fn has_snap_cycle(&self) -> bool {
+        matches!(self.phase, OverlayPhase::Selected { .. })
+            && self.active_tool.is_none()
+            && self.snap_candidates.len() > 1
+    }
+
+    pub fn cycle_snap(&mut self, delta: i32) -> bool {
+        if !self.has_snap_cycle() || delta == 0 {
+            return false;
+        }
+        let len = self.snap_candidates.len();
+        self.snap_index = if delta > 0 {
+            (self.snap_index + 1) % len
+        } else {
+            (self.snap_index + len - 1) % len
+        };
+        self.phase = OverlayPhase::Selected { rect: self.snap_candidates[self.snap_index] };
+        true
     }
 
     pub fn current_color(&self) -> Color {
@@ -344,6 +374,10 @@ impl<'a> State<'a> {
             OverlayPhase::Drawing { selection, .. } | OverlayPhase::EditingText { selection, .. } => {
                 Some(*selection)
             }
+            OverlayPhase::Lasso { points, moved: true, .. } => {
+                capture_core::points_bounds(points).and_then(|r| r.intersect(self.bounds))
+            }
+            OverlayPhase::Lasso { moved: false, .. } => self.snapped(),
         }
     }
 
@@ -589,10 +623,12 @@ impl<'a> State<'a> {
                 // Starting a brand-new selection clears prior annotations.
                 self.annotations.clear();
                 self.redo_stack.clear();
+                self.snap_candidates.clear();
             }
             OverlayPhase::Hovering => self.anchor_snap = self.snapped(),
             _ => return None,
         }
+        self.snap_candidates.clear();
         self.phase = OverlayPhase::DraggingNew {
             anchor_x,
             anchor_y,
@@ -601,6 +637,72 @@ impl<'a> State<'a> {
             moved: false,
         };
         None
+    }
+
+    pub fn right_down(&mut self, point: Point) {
+        self.cursor = point;
+        match self.phase {
+            OverlayPhase::Hovering => {
+                self.phase = OverlayPhase::Lasso {
+                    anchor: point,
+                    points: vec![point],
+                    moved: false,
+                    was_hovering: true,
+                };
+            }
+            OverlayPhase::Selected { .. } if self.active_tool.is_none() => {
+                self.phase = OverlayPhase::Lasso {
+                    anchor: point,
+                    points: vec![point],
+                    moved: false,
+                    was_hovering: false,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub fn right_up<F>(&mut self, point: Point, resolve_snap: F) -> Option<OverlayOutcome>
+    where
+        F: FnOnce(&[Point], Rect) -> Vec<Rect>,
+    {
+        self.mouse_move(point);
+        if matches!(self.phase, OverlayPhase::Lasso { .. }) {
+            if let OverlayPhase::Lasso { points, moved, was_hovering, .. } =
+                std::mem::replace(&mut self.phase, OverlayPhase::Hovering)
+            {
+                if !moved {
+                    if was_hovering {
+                        return Some(OverlayOutcome::Cancelled);
+                    }
+                    self.active_tool = None;
+                    self.annotations.clear();
+                    self.redo_stack.clear();
+                    self.snap_candidates.clear();
+                    return None;
+                }
+                if let Some(aabb) =
+                    capture_core::points_bounds(&points).and_then(|r| r.intersect(self.bounds))
+                {
+                    let mut candidates = resolve_snap(&points, aabb)
+                        .into_iter()
+                        .filter_map(|r| r.intersect(self.bounds))
+                        .collect::<Vec<_>>();
+                    if !candidates.contains(&aabb) {
+                        candidates.push(aabb);
+                    }
+                    let chosen = candidates[0];
+                    self.annotations.clear();
+                    self.redo_stack.clear();
+                    self.active_tool = None;
+                    self.snap_candidates = candidates;
+                    self.snap_index = 0;
+                    self.phase = OverlayPhase::Selected { rect: chosen };
+                }
+            }
+            return None;
+        }
+        self.cancel()
     }
 
     pub fn mouse_move(&mut self, point: Point) {
@@ -615,6 +717,13 @@ impl<'a> State<'a> {
                 *current = clamped;
                 if *tool == AnnotationTool::Brush && points.last() != Some(&clamped) {
                     points.push(clamped);
+                }
+            }
+            OverlayPhase::Lasso { anchor, points, moved, .. } => {
+                *moved |= anchor.0.abs_diff(point.0).max(anchor.1.abs_diff(point.1)) >= 4;
+                if points.last().is_none_or(|p| p.0.abs_diff(point.0).max(p.1.abs_diff(point.1)) >= 2)
+                {
+                    points.push(point);
                 }
             }
             _ => {}
@@ -652,6 +761,7 @@ impl<'a> State<'a> {
                 | OverlayPhase::Moving { .. }
                 | OverlayPhase::Resizing { .. }
                 | OverlayPhase::Drawing { .. }
+                | OverlayPhase::Lasso { .. }
         )
     }
 
@@ -686,6 +796,7 @@ impl<'a> State<'a> {
         self.active_tool = None;
         self.annotations.clear();
         self.redo_stack.clear();
+        self.snap_candidates.clear();
         self.anchor_snap = None;
         None
     }
@@ -949,5 +1060,36 @@ mod tests {
             }
             _ => panic!("expected confirmed"),
         }
+    }
+
+    #[test]
+    fn right_drag_lasso_snaps_and_wheel_cycles_while_right_click_cancels() {
+        let mut state = State::new(BOUNDS, &[BOUNDS], &[], (0, 0));
+        // Short right-click in Hovering cancels immediately.
+        state.right_down((10, 10));
+        assert_eq!(state.right_up((11, 11), |_, _| Vec::new()), Some(OverlayOutcome::Cancelled));
+
+        // Right-drag >= 4px enters lasso and snaps to resolver candidates.
+        let mut state = State::new(BOUNDS, &[BOUNDS], &[], (0, 0));
+        let card_union = rect(20, 20, 160, 120);
+        let parent_box = rect(10, 10, 180, 140);
+        state.right_down((25, 25));
+        state.mouse_move((150, 30));
+        state.mouse_move((155, 115));
+        assert_eq!(
+            state.right_up((25, 115), |_, _| vec![card_union, parent_box]),
+            None
+        );
+        assert_eq!(state.phase, OverlayPhase::Selected { rect: card_union });
+        assert!(state.has_snap_cycle());
+
+        // Mouse wheel cycles between candidate snap levels.
+        assert!(state.cycle_snap(1));
+        assert_eq!(state.phase, OverlayPhase::Selected { rect: parent_box });
+
+        // Short right-click in Selected clears selection back to Hovering.
+        state.right_down((50, 50));
+        assert_eq!(state.right_up((50, 50), |_, _| Vec::new()), None);
+        assert_eq!(state.phase, OverlayPhase::Hovering);
     }
 }

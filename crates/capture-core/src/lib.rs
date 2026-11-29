@@ -3,12 +3,14 @@
 mod annotate;
 mod image;
 mod rect;
+mod snap;
 
 pub use annotate::{
     apply_annotation, apply_annotations, arrow_geometry, Annotation, Color,
 };
 pub use image::{CapturedImage, ColorSpace, PixelFormat, PngEncodeMode};
 pub use rect::Rect;
+pub use snap::{points_bounds, snap_lasso_bgra};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

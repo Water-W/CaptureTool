@@ -1,0 +1,120 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn detect() -> Self {
+        if let Ok(val) = std::env::var("CAPTURETOOL_LANG") {
+            let lower = val.to_ascii_lowercase();
+            if lower.starts_with("en") {
+                return Self::En;
+            }
+            if lower.starts_with("zh") {
+                return Self::Zh;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let lang_id = unsafe { ::windows::Win32::Globalization::GetUserDefaultUILanguage() };
+            // Primary language ID 0x04 is LANG_CHINESE (Simplified & Traditional).
+            if (lang_id & 0x03FF) == 0x04 {
+                return Self::Zh;
+            }
+        }
+        Self::En
+    }
+
+    pub const fn ui_font(self) -> &'static str {
+        match self {
+            Self::Zh => "Microsoft YaHei UI",
+            Self::En => "Segoe UI",
+        }
+    }
+
+    pub const fn locale(self) -> &'static str {
+        match self {
+            Self::Zh => "zh-cn",
+            Self::En => "en-us",
+        }
+    }
+
+    pub const fn tool_rect(self) -> &'static str {
+        match self { Self::Zh => "矩形", Self::En => "Rect" }
+    }
+
+    pub const fn tool_arrow(self) -> &'static str {
+        match self { Self::Zh => "箭头", Self::En => "Arrow" }
+    }
+
+    pub const fn tool_brush(self) -> &'static str {
+        match self { Self::Zh => "画笔", Self::En => "Brush" }
+    }
+
+    pub const fn tool_mosaic(self) -> &'static str {
+        match self { Self::Zh => "打码", Self::En => "Mosaic" }
+    }
+
+    pub const fn tool_text(self) -> &'static str {
+        match self { Self::Zh => "文字", Self::En => "Text" }
+    }
+
+    pub const fn undo(self) -> &'static str {
+        match self { Self::Zh => "撤销", Self::En => "Undo" }
+    }
+
+    pub const fn redo(self) -> &'static str {
+        match self { Self::Zh => "重做", Self::En => "Redo" }
+    }
+
+    pub const fn pin(self) -> &'static str {
+        match self { Self::Zh => "贴图", Self::En => "Pin" }
+    }
+
+    pub const fn copy(self) -> &'static str {
+        match self { Self::Zh => "复制", Self::En => "Copy" }
+    }
+
+    pub const fn save(self) -> &'static str {
+        match self { Self::Zh => "保存", Self::En => "Save" }
+    }
+
+    pub const fn cancel(self) -> &'static str {
+        match self { Self::Zh => "取消", Self::En => "Esc" }
+    }
+
+    pub const fn lasso_hint(self) -> &'static str {
+        match self {
+            Self::Zh => "智能圈选 · 松开右键自动对齐边框",
+            Self::En => "Smart Lasso · Release right button to snap",
+        }
+    }
+
+    pub const fn cycle_hint(self) -> &'static str {
+        match self {
+            Self::Zh => "滚轮切换对齐范围",
+            Self::En => "Scroll to cycle snap",
+        }
+    }
+
+    pub const fn pin_copy(self) -> &'static str {
+        match self { Self::Zh => "复制图片 (Ctrl+C)", Self::En => "Copy Image (Ctrl+C)" }
+    }
+
+    pub const fn pin_save(self) -> &'static str {
+        match self { Self::Zh => "保存 PNG (Ctrl+S)", Self::En => "Save PNG (Ctrl+S)" }
+    }
+
+    pub const fn pin_reset_size(self) -> &'static str {
+        match self { Self::Zh => "重置尺寸 (100%)", Self::En => "Reset Size (100%)" }
+    }
+
+    pub const fn pin_reset_opacity(self) -> &'static str {
+        match self { Self::Zh => "重置透明度 (100%)", Self::En => "Reset Opacity (100%)" }
+    }
+
+    pub const fn pin_close(self) -> &'static str {
+        match self { Self::Zh => "关闭贴图 (Esc)", Self::En => "Close (Esc)" }
+    }
+}
