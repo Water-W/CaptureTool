@@ -36,6 +36,18 @@ CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture 
 - 双击 / `Ctrl+C`：复制贴图到剪贴板；`Ctrl+S`：保存 PNG
 - 右键：快捷菜单（复制 / 保存 / 重置 100% 尺寸 / 重置透明度 / 关闭）；`Esc`：关闭贴图
 
+## Windows Installer / Windows 安装包
+
+- **直接下载**：前往 [GitHub Releases](https://github.com/Water-W/CaptureTool/releases) 下载 `CaptureTool-Setup-v*-x64.exe`（标准安装程序，支持开始菜单、桌面快捷方式、开机自启与系统卸载）或 `CaptureTool-Portable-v*-x64.zip`（免安装绿色版）。
+- **本地打包**：
+
+```powershell
+# 生成便携版 ZIP；若本机已安装 Inno Setup 6，同时生成 .exe 安装包
+powershell -ExecutionPolicy Bypass -File installer/windows/build-installer.ps1
+```
+
+- **自动发布**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）后，GitHub Actions 会自动编译测试并发布 Windows 安装包到 GitHub Releases。
+
 ## Build & Run / 构建与运行
 
 需要安装稳定版 Rust（Windows 需 MSVC 工具链与 Windows SDK）：
