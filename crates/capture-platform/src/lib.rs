@@ -214,6 +214,12 @@ pub fn copy_image_to_clipboard(image: &CapturedImage, png_bytes: &[u8]) -> Resul
     backend::copy_image_to_clipboard(image, png_bytes)
 }
 
+/// Places a file path onto the system clipboard (`CF_HDROP` on Windows) so it
+/// can be pasted directly into chat apps or file managers with `Ctrl+V`.
+pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    backend::copy_file_to_clipboard(path)
+}
+
 /// Crops a physical desktop rectangle. Areas between monitors are transparent.
 pub fn crop_virtual_region(captures: &[MonitorCapture], region: Rect) -> Result<CapturedImage> {
     if region.is_empty() {

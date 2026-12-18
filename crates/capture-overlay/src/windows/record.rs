@@ -255,28 +255,50 @@ fn record_loop(
     let mut encoder = Mp4VideoEncoder::new(output_path, config)?;
 
     let frame_period = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let frame_dur_100ns = (10_000_000i64 / i64::from(fps)).max(1);
-    let mut timestamp_100ns = 0i64;
-    let mut active_ms = 0u64;
-    let mut last_tick = Instant::now();
+    let nominal_dur_100ns = (10_000_000i64 / i64::from(fps)).max(1);
+    let mut active_ns: u128 = 0;
+    let mut last_clock = Instant::now();
+    let mut started = false;
+    let mut pending: Option<(capture_core::CapturedImage, i64)> = None;
 
     while !shared.stop.load(Ordering::SeqCst) && !shared.cancel.load(Ordering::SeqCst) {
         if shared.paused.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(30));
-            last_tick = Instant::now();
+            last_clock = Instant::now();
             continue;
         }
 
         let frame_start = Instant::now();
-        let frame = capturer.capture_region(region)?;
-        encoder.write_frame(&frame, timestamp_100ns, frame_dur_100ns)?;
-        timestamp_100ns += frame_dur_100ns;
-        shared.frames.fetch_add(1, Ordering::Relaxed);
+        if !started {
+            started = true;
+            last_clock = frame_start;
+        } else {
+            active_ns = active_ns
+                .saturating_add(frame_start.saturating_duration_since(last_clock).as_nanos());
+            last_clock = frame_start;
+        }
 
-        let now = Instant::now();
-        active_ms = active_ms.saturating_add(now.saturating_duration_since(last_tick).as_millis() as u64);
-        last_tick = now;
-        shared.elapsed_ms.store(active_ms, Ordering::Relaxed);
+        let mut pts_100ns = (active_ns / 100) as i64;
+        if let Some((_, prev_pts)) = pending {
+            if pts_100ns <= prev_pts {
+                pts_100ns = prev_pts + 1;
+            }
+        }
+
+        let frame = capturer.capture_region(region)?;
+        if let Some((prev_frame, prev_pts)) = pending.replace((frame, pts_100ns)) {
+            let dur = (pts_100ns - prev_pts).max(1);
+            encoder.write_frame(&prev_frame, prev_pts, dur)?;
+            shared.frames.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let after_capture = Instant::now();
+        active_ns = active_ns
+            .saturating_add(after_capture.saturating_duration_since(last_clock).as_nanos());
+        last_clock = after_capture;
+        shared
+            .elapsed_ms
+            .store((active_ns / 1_000_000) as u64, Ordering::Relaxed);
 
         let spent = frame_start.elapsed();
         if spent < frame_period {
@@ -288,6 +310,20 @@ fn record_loop(
         drop(encoder);
         let _ = std::fs::remove_file(output_path);
         return Ok(());
+    }
+
+    if let Some((last_frame, last_pts)) = pending.take() {
+        let now = Instant::now();
+        if started && !shared.paused.load(Ordering::SeqCst) {
+            active_ns = active_ns.saturating_add(now.saturating_duration_since(last_clock).as_nanos());
+        }
+        let end_pts = (active_ns / 100) as i64;
+        let dur = (end_pts - last_pts).max(nominal_dur_100ns);
+        encoder.write_frame(&last_frame, last_pts, dur)?;
+        shared.frames.fetch_add(1, Ordering::Relaxed);
+        shared
+            .elapsed_ms
+            .store((active_ns / 1_000_000) as u64, Ordering::Relaxed);
     }
 
     encoder.finish()?;

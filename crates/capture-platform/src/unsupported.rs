@@ -20,6 +20,10 @@ pub(crate) fn copy_image_to_clipboard(_: &CapturedImage, _: &[u8]) -> Result<()>
     Err(Error::Unsupported("image clipboard"))
 }
 
+pub(crate) fn copy_file_to_clipboard(_: &Path) -> Result<()> {
+    Err(Error::Unsupported("file clipboard"))
+}
+
 pub(crate) struct Capturer;
 
 impl Capturer {

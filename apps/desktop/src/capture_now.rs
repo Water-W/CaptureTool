@@ -27,8 +27,11 @@ pub(super) fn run(capturer: &mut ScreenCapturer, blocking_pin: bool) -> Result<(
         let output_path = recording_path()?;
         let run_rec = move || match capture_overlay::run_screen_recorder(region, output_path, 30) {
             Ok(RecordOutcome::Saved { path, frames, duration_ms }) => {
+                if let Err(err) = capture_platform::copy_file_to_clipboard(&path) {
+                    eprintln!("capturetool record clipboard: {err}");
+                }
                 println!(
-                    "Saved recording {} ({} frames, {:.1}s)",
+                    "Saved recording {} ({} frames, {:.1}s) and copied file to clipboard",
                     path.display(),
                     frames,
                     duration_ms as f64 / 1000.0,

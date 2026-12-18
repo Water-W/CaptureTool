@@ -1,3 +1,5 @@
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
@@ -15,6 +17,7 @@ use capture_core::CapturedImage;
 
 use crate::{Error, Result};
 
+const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 
 pub(crate) fn copy_image_to_clipboard(image: &CapturedImage, png_bytes: &[u8]) -> Result<()> {
@@ -34,6 +37,36 @@ pub(crate) fn copy_image_to_clipboard(image: &CapturedImage, png_bytes: &[u8]) -
     png.publish(png_format)?;
     dib.publish(CF_DIBV5)?;
     Ok(())
+}
+
+pub(crate) fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    let bytes = encode_dropfiles_utf16(path)?;
+    let dropfiles = ClipboardMemory::new(&bytes)?;
+    let owner = ClipboardOwner::new()?;
+    let _clipboard = OpenClipboardGuard::open(owner.0)?;
+    unsafe { EmptyClipboard()? };
+    dropfiles.publish(CF_HDROP)?;
+    Ok(())
+}
+
+fn encode_dropfiles_utf16(path: &Path) -> Result<Vec<u8>> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() {
+        return Err(Error::Capture("file clipboard path is empty"));
+    }
+    // Win32 DROPFILES header (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1.
+    let mut bytes = Vec::with_capacity(20 + (wide.len() + 2) * 2);
+    bytes.extend_from_slice(&20u32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    for unit in wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    // Double null terminator for the file list.
+    bytes.extend_from_slice(&[0u8; 4]);
+    Ok(bytes)
 }
 
 struct ClipboardOwner(HWND);
@@ -115,5 +148,19 @@ impl Drop for ClipboardMemory {
         if let Some(handle) = self.0 {
             let _ = unsafe { GlobalFree(handle) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropfiles_header_and_double_null_utf16_are_valid() {
+        let path = Path::new(r"C:\tmp\a.mp4");
+        let bytes = encode_dropfiles_utf16(path).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 1); // fWide = TRUE
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]); // double NUL UTF-16
     }
 }
