@@ -45,6 +45,16 @@ impl StrokeSize {
             Self::Large => 36,
         }
     }
+
+    pub const fn step(self, delta: i32) -> Self {
+        match (self, delta > 0, delta < 0) {
+            (Self::Small, true, _) => Self::Medium,
+            (Self::Medium, true, _) => Self::Large,
+            (Self::Large, _, true) => Self::Medium,
+            (Self::Medium, _, true) => Self::Small,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +95,7 @@ pub(super) enum ToolbarButton {
     Undo,
     Redo,
     Pin,
+    Record,
     Copy,
     Save,
     Cancel,
@@ -104,6 +115,7 @@ pub(super) enum Key {
     Copy,
     Save,
     Pin,
+    Record,
     Undo,
     Redo,
     Tool(AnnotationTool),
@@ -116,7 +128,7 @@ pub(super) struct Toolbar {
 }
 
 impl Toolbar {
-    const BUTTONS: [(ToolbarButton, u32); 11] = [
+    const BUTTONS: [(ToolbarButton, u32); 12] = [
         (ToolbarButton::Tool(AnnotationTool::Rect), 44),
         (ToolbarButton::Tool(AnnotationTool::Arrow), 48),
         (ToolbarButton::Tool(AnnotationTool::Brush), 48),
@@ -125,11 +137,12 @@ impl Toolbar {
         (ToolbarButton::Undo, 44),
         (ToolbarButton::Redo, 44),
         (ToolbarButton::Pin, 46),
+        (ToolbarButton::Record, 46),
         (ToolbarButton::Copy, 52),
         (ToolbarButton::Save, 52),
         (ToolbarButton::Cancel, 54),
     ];
-    const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 52 + 52 + 54;
+    const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 46 + 52 + 52 + 54;
     const HEIGHT: u32 = 38;
 
     pub fn new(selection: Rect, bounds: Rect) -> Self {
@@ -154,7 +167,7 @@ impl Toolbar {
         }
     }
 
-    pub fn buttons(&self) -> [(ToolbarButton, Rect); 11] {
+    pub fn buttons(&self) -> [(ToolbarButton, Rect); 12] {
         let mut cursor = 0u32;
         std::array::from_fn(|index| {
             let (button, weight) = Self::BUTTONS[index];
@@ -318,6 +331,10 @@ impl<'a> State<'a> {
             && self.snap_candidates.len() > 1
     }
 
+    pub fn snap_cycle_status(&self) -> Option<(usize, usize)> {
+        self.has_snap_cycle().then_some((self.snap_index + 1, self.snap_candidates.len()))
+    }
+
     pub fn cycle_snap(&mut self, delta: i32) -> bool {
         if !self.has_snap_cycle() || delta == 0 {
             return false;
@@ -330,6 +347,26 @@ impl<'a> State<'a> {
         };
         self.phase = OverlayPhase::Selected { rect: self.snap_candidates[self.snap_index] };
         true
+    }
+
+    /// Handles a mouse wheel notch (`delta > 0` = scroll up, `delta < 0` = scroll down).
+    /// When an annotation tool is active, adjusts stroke/font size; otherwise cycles
+    /// through smart-lasso snap candidates if available.
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        if self.active_tool.is_some()
+            && matches!(self.phase, OverlayPhase::Selected { .. } | OverlayPhase::EditingText { .. })
+        {
+            let next = self.size.step(delta);
+            if next != self.size {
+                self.size = next;
+                return true;
+            }
+            return false;
+        }
+        self.cycle_snap(if delta > 0 { -1 } else { 1 })
     }
 
     pub fn current_color(&self) -> Color {
@@ -551,6 +588,7 @@ impl<'a> State<'a> {
                     None
                 }
                 ToolbarButton::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
+                ToolbarButton::Record => Some(self.confirm(rect, OverlayAction::RecordScreen)),
                 ToolbarButton::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
                 ToolbarButton::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
                 ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),
@@ -826,6 +864,7 @@ impl<'a> State<'a> {
             Key::Enter | Key::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
             Key::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
             Key::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
+            Key::Record => Some(self.confirm(rect, OverlayAction::RecordScreen)),
             Key::Undo => {
                 self.undo();
                 None
@@ -978,6 +1017,7 @@ mod tests {
         assert_eq!(state.key(Key::Copy, false), Some(confirm(expected, OverlayAction::CopyToClipboard)));
         assert_eq!(state.key(Key::Save, false), Some(confirm(expected, OverlayAction::SaveAndCopy)));
         assert_eq!(state.key(Key::Pin, false), Some(confirm(expected, OverlayAction::PinToScreen)));
+        assert_eq!(state.key(Key::Record, false), Some(confirm(expected, OverlayAction::RecordScreen)));
     }
 
     #[test]
@@ -1005,6 +1045,7 @@ mod tests {
         for (button, area) in toolbar.buttons() {
             let expected = match button {
                 ToolbarButton::Pin => Some(confirm(selection, OverlayAction::PinToScreen)),
+                ToolbarButton::Record => Some(confirm(selection, OverlayAction::RecordScreen)),
                 ToolbarButton::Copy => Some(confirm(selection, OverlayAction::CopyToClipboard)),
                 ToolbarButton::Save => Some(confirm(selection, OverlayAction::SaveAndCopy)),
                 ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),
@@ -1082,10 +1123,23 @@ mod tests {
         );
         assert_eq!(state.phase, OverlayPhase::Selected { rect: card_union });
         assert!(state.has_snap_cycle());
+        assert_eq!(state.snap_cycle_status(), Some((1, 3)));
 
         // Mouse wheel cycles between candidate snap levels.
-        assert!(state.cycle_snap(1));
+        assert!(state.wheel(-1));
         assert_eq!(state.phase, OverlayPhase::Selected { rect: parent_box });
+        assert_eq!(state.snap_cycle_status(), Some((2, 3)));
+
+        // When an annotation tool is active, wheel adjusts stroke/font size instead.
+        state.key(Key::Tool(AnnotationTool::Brush), false);
+        assert_eq!(state.size, StrokeSize::Medium);
+        assert!(state.wheel(1));
+        assert_eq!(state.size, StrokeSize::Large);
+        assert!(state.wheel(-1));
+        assert_eq!(state.size, StrokeSize::Medium);
+        assert!(state.wheel(-1));
+        assert_eq!(state.size, StrokeSize::Small);
+        state.key(Key::Tool(AnnotationTool::Brush), false);
 
         // Short right-click in Selected clears selection back to Hovering.
         state.right_down((50, 50));

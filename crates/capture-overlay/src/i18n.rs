@@ -72,6 +72,26 @@ impl Lang {
         match self { Self::Zh => "贴图", Self::En => "Pin" }
     }
 
+    pub const fn record(self) -> &'static str {
+        match self { Self::Zh => "录屏", Self::En => "Rec" }
+    }
+
+    pub const fn rec_pause(self) -> &'static str {
+        match self { Self::Zh => "暂停", Self::En => "Pause" }
+    }
+
+    pub const fn rec_resume(self) -> &'static str {
+        match self { Self::Zh => "继续", Self::En => "Resume" }
+    }
+
+    pub const fn rec_stop(self) -> &'static str {
+        match self { Self::Zh => "停止", Self::En => "Stop" }
+    }
+
+    pub const fn rec_cancel(self) -> &'static str {
+        match self { Self::Zh => "取消", Self::En => "Cancel" }
+    }
+
     pub const fn copy(self) -> &'static str {
         match self { Self::Zh => "复制", Self::En => "Copy" }
     }

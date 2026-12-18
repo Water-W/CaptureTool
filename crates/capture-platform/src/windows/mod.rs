@@ -3,6 +3,7 @@ mod dpi;
 mod dxgi;
 mod gdi;
 mod monitors;
+mod mp4;
 mod windows_enum;
 
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ use crate::{CaptureBackendKind, Error, MonitorCapture, MonitorInfo, Result};
 pub(crate) use clipboard::copy_image_to_clipboard;
 pub(crate) use dpi::enable_high_dpi_awareness;
 pub(crate) use monitors::enumerate_monitors;
+pub(crate) use mp4::Mp4Encoder;
 pub(crate) use windows_enum::enumerate_windows;
 
 pub(crate) struct Capturer {

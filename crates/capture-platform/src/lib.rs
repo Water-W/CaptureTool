@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use capture_core::{CapturedImage, ColorSpace, PixelFormat, Rect};
 
 #[cfg(target_os = "macos")]
@@ -136,6 +138,75 @@ impl ScreenCapturer {
 
     pub fn capture_monitor(&mut self, monitor_id: &str) -> Result<MonitorCapture> {
         self.backend.capture_monitor(monitor_id)
+    }
+
+    /// Captures only the monitor(s) overlapping `region` and crops to `region`.
+    pub fn capture_region(&mut self, region: Rect) -> Result<CapturedImage> {
+        if region.is_empty() {
+            return Err(capture_core::Error::CropOutOfBounds.into());
+        }
+        let ids: Vec<String> = self
+            .monitors()
+            .iter()
+            .filter(|m| m.rect.intersect(region).is_some())
+            .map(|m| m.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Err(capture_core::Error::CropOutOfBounds.into());
+        }
+        let mut captures = Vec::with_capacity(ids.len());
+        for id in &ids {
+            captures.push(self.capture_monitor(id)?);
+        }
+        crop_virtual_region(&captures, region)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+impl VideoConfig {
+    pub fn recommended(width: u32, height: u32, fps: u32) -> Self {
+        let fps = fps.clamp(1, 120);
+        let pixels = u64::from(width.max(2)) * u64::from(height.max(2));
+        // ~0.16 bits per pixel gives crisp text/UI clarity for desktop screen recording.
+        let estimated = (pixels * u64::from(fps) * 16) / 100;
+        let bitrate = estimated.clamp(2_500_000, 24_000_000) as u32;
+        Self { width, height, fps, bitrate }
+    }
+}
+
+pub struct Mp4VideoEncoder {
+    backend: backend::Mp4Encoder,
+}
+
+impl Mp4VideoEncoder {
+    pub fn new(path: &Path, config: VideoConfig) -> Result<Self> {
+        Ok(Self {
+            backend: backend::Mp4Encoder::new(path, config)?,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.backend.dimensions()
+    }
+
+    pub fn write_frame(
+        &mut self,
+        image: &CapturedImage,
+        timestamp_100ns: i64,
+        duration_100ns: i64,
+    ) -> Result<()> {
+        self.backend.write_frame(image, timestamp_100ns, duration_100ns)
+    }
+
+    pub fn finish(self) -> Result<()> {
+        self.backend.finish()
     }
 }
 

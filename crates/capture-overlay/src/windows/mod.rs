@@ -1,4 +1,5 @@
 mod pin;
+mod record;
 mod render;
 mod uia;
 
@@ -41,6 +42,14 @@ pub(super) fn run_pin_window(
     save_dir: Option<PathBuf>,
 ) -> Result<(), OverlayError> {
     pin::run(image, origin, save_dir)
+}
+
+pub(super) fn run_screen_recorder(
+    region: Rect,
+    output_path: PathBuf,
+    fps: u32,
+) -> Result<crate::RecordOutcome, OverlayError> {
+    record::run(region, output_path, fps)
 }
 
 pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, OverlayError> {
@@ -201,7 +210,7 @@ fn message_loop(
             }
             WM_MOUSEWHEEL => {
                 let delta = ((msg.wParam.0 >> 16) as i16) as i32;
-                if !state.cycle_snap(if delta > 0 { -1 } else { 1 }) {
+                if !state.wheel(if delta > 0 { 1 } else { -1 }) {
                     continue;
                 }
                 None
@@ -312,7 +321,31 @@ fn resolve_lasso_snap(
             candidates.push(rect);
         }
     }
-    candidates
+    let mut deduped: Vec<Rect> = Vec::with_capacity(candidates.len());
+    for rect in candidates {
+        if !deduped.iter().any(|existing| rects_nearly_same(*existing, rect)) {
+            deduped.push(rect);
+        }
+    }
+    deduped
+}
+
+fn rects_nearly_same(a: Rect, b: Rect) -> bool {
+    let edges_close = a.x.abs_diff(b.x) <= 4
+        && a.y.abs_diff(b.y) <= 4
+        && a.right().abs_diff(b.right()) <= 4
+        && a.bottom().abs_diff(b.bottom()) <= 4;
+    if edges_close {
+        return true;
+    }
+    let Some(inter) = a.intersect(b) else {
+        return false;
+    };
+    let inter_area = u64::from(inter.width) * u64::from(inter.height);
+    let area_a = u64::from(a.width) * u64::from(a.height);
+    let area_b = u64::from(b.width) * u64::from(b.height);
+    let union = area_a + area_b - inter_area;
+    union > 0 && inter_area.saturating_mul(100) >= union.saturating_mul(96)
 }
 
 fn cancel(state: &mut State<'_>) -> Option<OverlayOutcome> {
@@ -358,6 +391,7 @@ fn key_for(vk: i32, editing_text: bool) -> Option<Key> {
         0x43 if ctrl => Key::Copy,
         0x53 if ctrl => Key::Save,
         0x50 => Key::Pin,
+        0x56 => Key::Record,
         0x5A if ctrl && shift => Key::Redo,
         0x5A if ctrl => Key::Undo,
         0x59 if ctrl => Key::Redo,

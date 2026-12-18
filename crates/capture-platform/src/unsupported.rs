@@ -1,6 +1,8 @@
+use std::path::Path;
+
 use capture_core::CapturedImage;
 
-use crate::{Error, MonitorCapture, MonitorInfo, Result, WindowInfo};
+use crate::{Error, MonitorCapture, MonitorInfo, Result, VideoConfig, WindowInfo};
 
 pub(crate) fn enable_high_dpi_awareness() -> Result<()> {
     Ok(())
@@ -35,5 +37,25 @@ impl Capturer {
 
     pub(crate) fn capture_monitor(&mut self, _: &str) -> Result<MonitorCapture> {
         Err(Error::Unsupported("screen capture"))
+    }
+}
+
+pub(crate) struct Mp4Encoder;
+
+impl Mp4Encoder {
+    pub(crate) fn new(_: &Path, _: VideoConfig) -> Result<Self> {
+        Err(Error::Unsupported("MP4 screen recording"))
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    pub(crate) fn write_frame(&mut self, _: &CapturedImage, _: i64, _: i64) -> Result<()> {
+        Err(Error::Unsupported("MP4 screen recording"))
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        Err(Error::Unsupported("MP4 screen recording"))
     }
 }

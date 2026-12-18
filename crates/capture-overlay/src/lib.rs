@@ -16,6 +16,17 @@ pub enum OverlayAction {
     CopyToClipboard,
     SaveAndCopy,
     PinToScreen,
+    RecordScreen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordOutcome {
+    Saved {
+        path: PathBuf,
+        frames: u64,
+        duration_ms: u64,
+    },
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +153,25 @@ pub fn run_pin_window(
     #[cfg(not(windows))]
     {
         let _ = (image, origin, save_dir);
+        Err(OverlayError::UnsupportedPlatform)
+    }
+}
+
+/// Records the given virtual-desktop `region` into an H.264 MP4 file at
+/// `output_path` with a floating Pause/Stop/Cancel control bar and border HUD.
+/// Blocks until recording is stopped or cancelled.
+pub fn run_screen_recorder(
+    region: Rect,
+    output_path: PathBuf,
+    fps: u32,
+) -> Result<RecordOutcome, OverlayError> {
+    #[cfg(windows)]
+    {
+        self::windows::run_screen_recorder(region, output_path, fps)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (region, output_path, fps);
         Err(OverlayError::UnsupportedPlatform)
     }
 }

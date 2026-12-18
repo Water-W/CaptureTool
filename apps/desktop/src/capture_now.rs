@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use capture_core::PngEncodeMode;
-use capture_overlay::{OverlayAction, OverlayOutcome, OverlayRequest};
+use capture_overlay::{OverlayAction, OverlayOutcome, OverlayRequest, RecordOutcome};
 use capture_platform::{crop_virtual_region, ScreenCapturer};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -21,6 +21,33 @@ pub(super) fn run(capturer: &mut ScreenCapturer, blocking_pin: bool) -> Result<(
         println!("Capture cancelled.");
         return Ok(());
     };
+
+    if action == OverlayAction::RecordScreen {
+        drop(captures);
+        let output_path = recording_path()?;
+        let run_rec = move || match capture_overlay::run_screen_recorder(region, output_path, 30) {
+            Ok(RecordOutcome::Saved { path, frames, duration_ms }) => {
+                println!(
+                    "Saved recording {} ({} frames, {:.1}s)",
+                    path.display(),
+                    frames,
+                    duration_ms as f64 / 1000.0,
+                );
+            }
+            Ok(RecordOutcome::Cancelled) => {
+                println!("Recording cancelled.");
+            }
+            Err(error) => {
+                eprintln!("capturetool record: {error}");
+            }
+        };
+        if blocking_pin {
+            run_rec();
+        } else {
+            std::thread::spawn(run_rec);
+        }
+        return Ok(());
+    }
 
     let start = Instant::now();
     let image = crop_virtual_region(&captures, region)?;
@@ -77,6 +104,20 @@ pub(super) fn screenshots_folder() -> Result<PathBuf, Box<dyn Error>> {
     let path = PathBuf::from(profile).join("Pictures").join("CaptureTool");
     fs::create_dir_all(&path)?;
     Ok(path)
+}
+
+fn recording_path() -> Result<PathBuf, Box<dyn Error>> {
+    let folder = screenshots_folder()?;
+    let time = unsafe { GetLocalTime() };
+    Ok(folder.join(format!(
+        "Record_{:04}{:02}{:02}_{:02}{:02}{:02}.mp4",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+    )))
 }
 
 fn save(png: &[u8]) -> Result<PathBuf, Box<dyn Error>> {

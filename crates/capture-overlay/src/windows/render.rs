@@ -527,8 +527,15 @@ impl View<'_> {
             .position(|view| view.bounds.contains(selection.x, selection.y))
             .or_else(|| views.iter().position(|view| view.bounds.intersect(selection).is_some()));
         if anchor.is_some_and(|index| std::ptr::eq(self, &views[index])) {
-            let text = if state.has_snap_cycle() {
-                format!("{} \u{00D7} {}  ·  {}", selection.width, selection.height, self.lang.cycle_hint())
+            let text = if let Some((index, total)) = state.snap_cycle_status() {
+                format!(
+                    "{} \u{00D7} {}  ·  {} ({}/{})",
+                    selection.width,
+                    selection.height,
+                    self.lang.cycle_hint(),
+                    index,
+                    total,
+                )
             } else {
                 format!("{} \u{00D7} {}", selection.width, selection.height)
             };
@@ -584,6 +591,7 @@ impl View<'_> {
                 ToolbarButton::Undo => self.lang.undo(),
                 ToolbarButton::Redo => self.lang.redo(),
                 ToolbarButton::Pin => self.lang.pin(),
+                ToolbarButton::Record => self.lang.record(),
                 ToolbarButton::Copy => self.lang.copy(),
                 ToolbarButton::Save => self.lang.save(),
                 ToolbarButton::Cancel => self.lang.cancel(),
@@ -592,6 +600,8 @@ impl View<'_> {
                 MUTED
             } else if is_active {
                 CYAN
+            } else if button == ToolbarButton::Record {
+                color(0xFF5A5F, 1.0)
             } else {
                 WHITE
             };

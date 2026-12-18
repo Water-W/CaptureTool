@@ -7,8 +7,8 @@ CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture 
 ## Workspace Architecture / 工作区结构
 
 - `crates/capture-core`: 纯 Rust 跨平台核心（物理像素几何、裁剪、标注模型与光栅化、HDR scRGB FP16 → SDR Filmic Tone Mapping、高速无损 PNG + `iCCP`/`sRGB` 编码、`CF_DIBV5` 编码）。
-- `crates/capture-platform`: 平台原生采集与系统能力抽象。Windows 端支持 PerMonitorV2 DPI、多 GPU DXGI Desktop Duplication（HDR FP16 & SDR）、显示器 ICC 与 SDR 白点读取、DWM 真实窗口边界枚举、双格式（`PNG` + `CF_DIBV5`）无损剪贴板；macOS / 其他平台已预留编译接口。
-- `crates/capture-overlay`: 多屏 HiDPI 原生 Direct2D GPU 选区遮罩、窗口边界自动吸附、放大镜取色与实时尺寸 HUD、交互式标注工具（矩形/箭头/画笔/马赛克/文字 + 撤销重做 + DirectWrite 原生文字烘焙）、悬浮贴图置顶（Pin to Screen）。
+- `crates/capture-platform`: 平台原生采集与系统能力抽象。Windows 端支持 PerMonitorV2 DPI、多 GPU DXGI Desktop Duplication（HDR FP16 & SDR）、显示器 ICC 与 SDR 白点读取、DWM 真实窗口边界枚举、双格式（`PNG` + `CF_DIBV5`）无损剪贴板、以及基于 Windows Media Foundation 的原生 H.264 `.mp4` 硬件/软件录屏编码；macOS / 其他平台已预留编译接口。
+- `crates/capture-overlay`: 多屏 HiDPI 原生 Direct2D GPU 选区遮罩、窗口边界与 UIA 控件自动吸附、右键智能圈选（Smart Lasso）与滚轮候选切换、放大镜取色与实时尺寸 HUD、交互式标注工具（矩形/箭头/画笔/马赛克/文字 + 滚轮调粗细/字号 + 撤销重做 + DirectWrite 原生文字烘焙）、悬浮贴图置顶（Pin to Screen）、以及区域录屏悬浮控制条（暂停/继续/停止/取消，自动防录屏穿透）。
 - `crates/capture-ffi`: 面向 Android（Kotlin + UniFFI）的 FFI 导出边界。
 - `apps/desktop`: 桌面端主程序（常驻系统托盘、全局热键、以及 `--info` / `--dump` / `--all` / `--copy` / `--capture-now` CLI 模式）。
 
@@ -21,7 +21,9 @@ CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture 
 - `4` / `M`：马赛克打码（Mosaic）
 - `5` / `T`：文字标注（Text，支持中文输入法、`Shift+Enter` 换行、`Enter` 提交）
 - `Ctrl+Z` / `Ctrl+Y`（或 `Ctrl+Shift+Z`）：撤销 / 重做
+- 滚轮：标注工具激活时调节线宽 / 马赛克块大小 / 字号；右键智能圈选后循环切换对齐候选框（显示 `1/N`）
 - `P`：贴图置顶（Pin to Screen）
+- `V`：区域录屏（Record Screen，导出原生 H.264 `.mp4` 到 `Pictures\CaptureTool`，悬浮控制条支持暂停/继续/停止/取消且自动排除在录制画面外）
 - `Enter` / `Ctrl+C` / 双击选区：复制无损图到剪贴板
 - `Ctrl+S`：保存 PNG 到 `Pictures\CaptureTool` 并复制
 - `Esc` / 右键：逐步退出文字输入 → 退出工具 → 清除选区 → 取消截图
