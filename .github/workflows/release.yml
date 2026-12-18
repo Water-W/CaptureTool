@@ -62,14 +62,13 @@ jobs:
         run: |
           $tag = "${{ steps.version.outputs.tag }}"
           $files = Get-ChildItem -Path dist -File | Where-Object { $_.Extension -in ".exe", ".zip", ".txt" } | ForEach-Object { $_.FullName }
-          $exists = $true
-          try {
-            gh release view $tag *> $null
-          } catch {
-            $exists = $false
-          }
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
           if ($exists) {
             gh release upload $tag $files --clobber
           } else {
             gh release create $tag $files --title "CaptureTool $tag" --generate-notes
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
