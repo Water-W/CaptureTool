@@ -96,6 +96,7 @@ pub(super) enum ToolbarButton {
     Redo,
     Pin,
     Record,
+    Long,
     Copy,
     Save,
     Cancel,
@@ -116,6 +117,7 @@ pub(super) enum Key {
     Save,
     Pin,
     Record,
+    Long,
     Undo,
     Redo,
     Tool(AnnotationTool),
@@ -128,7 +130,7 @@ pub(super) struct Toolbar {
 }
 
 impl Toolbar {
-    const BUTTONS: [(ToolbarButton, u32); 12] = [
+    const BUTTONS: [(ToolbarButton, u32); 13] = [
         (ToolbarButton::Tool(AnnotationTool::Rect), 44),
         (ToolbarButton::Tool(AnnotationTool::Arrow), 48),
         (ToolbarButton::Tool(AnnotationTool::Brush), 48),
@@ -138,11 +140,12 @@ impl Toolbar {
         (ToolbarButton::Redo, 44),
         (ToolbarButton::Pin, 46),
         (ToolbarButton::Record, 46),
-        (ToolbarButton::Copy, 52),
-        (ToolbarButton::Save, 52),
-        (ToolbarButton::Cancel, 54),
+        (ToolbarButton::Long, 54),
+        (ToolbarButton::Copy, 50),
+        (ToolbarButton::Save, 50),
+        (ToolbarButton::Cancel, 52),
     ];
-    const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 46 + 52 + 52 + 54;
+    const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 46 + 54 + 50 + 50 + 52;
     const HEIGHT: u32 = 38;
 
     pub fn new(selection: Rect, bounds: Rect) -> Self {
@@ -167,7 +170,7 @@ impl Toolbar {
         }
     }
 
-    pub fn buttons(&self) -> [(ToolbarButton, Rect); 12] {
+    pub fn buttons(&self) -> [(ToolbarButton, Rect); 13] {
         let mut cursor = 0u32;
         std::array::from_fn(|index| {
             let (button, weight) = Self::BUTTONS[index];
@@ -589,6 +592,7 @@ impl<'a> State<'a> {
                 }
                 ToolbarButton::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
                 ToolbarButton::Record => Some(self.confirm(rect, OverlayAction::RecordScreen)),
+                ToolbarButton::Long => Some(self.confirm(rect, OverlayAction::LongScreenshot)),
                 ToolbarButton::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
                 ToolbarButton::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
                 ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),
@@ -865,6 +869,7 @@ impl<'a> State<'a> {
             Key::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
             Key::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
             Key::Record => Some(self.confirm(rect, OverlayAction::RecordScreen)),
+            Key::Long => Some(self.confirm(rect, OverlayAction::LongScreenshot)),
             Key::Undo => {
                 self.undo();
                 None
@@ -979,8 +984,8 @@ mod tests {
         assert_eq!(state.selection(), Some(rect(-50, -30, -46, -26)));
         state.left_up((560, 80));
         assert_eq!(state.selection(), Some(rect(-50, -30, 500, 80)));
-        state.left_down((-80, 90), false);
-        state.left_up((-40, 90));
+        state.left_down((-200, 90), false);
+        state.left_up((-160, 90));
         assert_eq!(state.phase, OverlayPhase::Hovering);
     }
 
@@ -1018,6 +1023,7 @@ mod tests {
         assert_eq!(state.key(Key::Save, false), Some(confirm(expected, OverlayAction::SaveAndCopy)));
         assert_eq!(state.key(Key::Pin, false), Some(confirm(expected, OverlayAction::PinToScreen)));
         assert_eq!(state.key(Key::Record, false), Some(confirm(expected, OverlayAction::RecordScreen)));
+        assert_eq!(state.key(Key::Long, false), Some(confirm(expected, OverlayAction::LongScreenshot)));
     }
 
     #[test]
@@ -1046,6 +1052,7 @@ mod tests {
             let expected = match button {
                 ToolbarButton::Pin => Some(confirm(selection, OverlayAction::PinToScreen)),
                 ToolbarButton::Record => Some(confirm(selection, OverlayAction::RecordScreen)),
+                ToolbarButton::Long => Some(confirm(selection, OverlayAction::LongScreenshot)),
                 ToolbarButton::Copy => Some(confirm(selection, OverlayAction::CopyToClipboard)),
                 ToolbarButton::Save => Some(confirm(selection, OverlayAction::SaveAndCopy)),
                 ToolbarButton::Cancel => Some(OverlayOutcome::Cancelled),

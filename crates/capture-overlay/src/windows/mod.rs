@@ -1,6 +1,7 @@
 mod pin;
 mod record;
 mod render;
+mod scroll;
 mod uia;
 
 use std::cell::Cell;
@@ -50,6 +51,10 @@ pub(super) fn run_screen_recorder(
     fps: u32,
 ) -> Result<crate::RecordOutcome, OverlayError> {
     record::run(region, output_path, fps)
+}
+
+pub(super) fn run_long_screenshot(region: Rect) -> Result<crate::LongOutcome, OverlayError> {
+    scroll::run(region)
 }
 
 pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, OverlayError> {
@@ -392,6 +397,7 @@ fn key_for(vk: i32, editing_text: bool) -> Option<Key> {
         0x53 if ctrl => Key::Save,
         0x50 => Key::Pin,
         0x56 => Key::Record,
+        0x4C => Key::Long,
         0x5A if ctrl && shift => Key::Redo,
         0x5A if ctrl => Key::Undo,
         0x59 if ctrl => Key::Redo,

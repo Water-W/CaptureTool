@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use capture_core::PngEncodeMode;
-use capture_overlay::{OverlayAction, OverlayOutcome, OverlayRequest, RecordOutcome};
+use capture_overlay::{LongOutcome, OverlayAction, OverlayOutcome, OverlayRequest, RecordOutcome};
 use capture_platform::{crop_virtual_region, ScreenCapturer};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -45,6 +45,45 @@ pub(super) fn run(capturer: &mut ScreenCapturer, blocking_pin: bool) -> Result<(
             run_rec();
         } else {
             std::thread::spawn(run_rec);
+        }
+        return Ok(());
+    }
+
+    if action == OverlayAction::LongScreenshot {
+        drop(captures);
+        let run_long = move || match capture_overlay::run_long_screenshot(region) {
+            Ok(LongOutcome::Completed { image, frames }) => {
+                match image.encode_png(PngEncodeMode::Fast) {
+                    Ok(png) => {
+                        if let Err(err) = capture_platform::copy_image_to_clipboard(&image, &png) {
+                            eprintln!("capturetool long clipboard: {err}");
+                        }
+                        match save_prefixed("LongCapture", &png) {
+                            Ok(path) => println!(
+                                "Saved long screenshot {} ({}x{}, {} frames, {} bytes) and copied to clipboard",
+                                path.display(),
+                                image.width,
+                                image.height,
+                                frames,
+                                png.len(),
+                            ),
+                            Err(err) => eprintln!("capturetool long save: {err}"),
+                        }
+                    }
+                    Err(err) => eprintln!("capturetool long encode: {err}"),
+                }
+            }
+            Ok(LongOutcome::Cancelled) => {
+                println!("Long screenshot cancelled.");
+            }
+            Err(error) => {
+                eprintln!("capturetool long: {error}");
+            }
+        };
+        if blocking_pin {
+            run_long();
+        } else {
+            std::thread::spawn(run_long);
         }
         return Ok(());
     }
@@ -121,10 +160,14 @@ fn recording_path() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn save(png: &[u8]) -> Result<PathBuf, Box<dyn Error>> {
+    save_prefixed("Capture", png)
+}
+
+fn save_prefixed(prefix: &str, png: &[u8]) -> Result<PathBuf, Box<dyn Error>> {
     let folder = screenshots_folder()?;
     let time = unsafe { GetLocalTime() };
     let path = folder.join(format!(
-        "Capture_{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}.png",
+        "{prefix}_{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}.png",
         time.wYear,
         time.wMonth,
         time.wDay,

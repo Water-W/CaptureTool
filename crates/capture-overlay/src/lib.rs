@@ -17,6 +17,16 @@ pub enum OverlayAction {
     SaveAndCopy,
     PinToScreen,
     RecordScreen,
+    LongScreenshot,
+}
+
+#[derive(Clone, Debug)]
+pub enum LongOutcome {
+    Completed {
+        image: CapturedImage,
+        frames: u32,
+    },
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +182,20 @@ pub fn run_screen_recorder(
     #[cfg(not(windows))]
     {
         let _ = (region, output_path, fps);
+        Err(OverlayError::UnsupportedPlatform)
+    }
+}
+
+/// Captures a vertically scrolling long screenshot of `region`, supporting both
+/// automatic wheel scrolling and manual user scrolling with real-time stitching.
+pub fn run_long_screenshot(region: Rect) -> Result<LongOutcome, OverlayError> {
+    #[cfg(windows)]
+    {
+        self::windows::run_long_screenshot(region)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = region;
         Err(OverlayError::UnsupportedPlatform)
     }
 }

@@ -592,6 +592,7 @@ impl View<'_> {
                 ToolbarButton::Redo => self.lang.redo(),
                 ToolbarButton::Pin => self.lang.pin(),
                 ToolbarButton::Record => self.lang.record(),
+                ToolbarButton::Long => self.lang.long_capture(),
                 ToolbarButton::Copy => self.lang.copy(),
                 ToolbarButton::Save => self.lang.save(),
                 ToolbarButton::Cancel => self.lang.cancel(),
@@ -602,6 +603,8 @@ impl View<'_> {
                 CYAN
             } else if button == ToolbarButton::Record {
                 color(0xFF5A5F, 1.0)
+            } else if button == ToolbarButton::Long {
+                color(0x4DD0FF, 1.0)
             } else {
                 WHITE
             };

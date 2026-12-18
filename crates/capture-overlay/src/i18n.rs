@@ -76,6 +76,26 @@ impl Lang {
         match self { Self::Zh => "录屏", Self::En => "Rec" }
     }
 
+    pub const fn long_capture(self) -> &'static str {
+        match self { Self::Zh => "长截图", Self::En => "Long" }
+    }
+
+    pub const fn scroll_auto(self) -> &'static str {
+        match self { Self::Zh => "自动", Self::En => "Auto" }
+    }
+
+    pub const fn scroll_manual(self) -> &'static str {
+        match self { Self::Zh => "手动", Self::En => "Manual" }
+    }
+
+    pub const fn scroll_done(self) -> &'static str {
+        match self { Self::Zh => "完成", Self::En => "Done" }
+    }
+
+    pub const fn scroll_bottom(self) -> &'static str {
+        match self { Self::Zh => "到底", Self::En => "End" }
+    }
+
     pub const fn rec_pause(self) -> &'static str {
         match self { Self::Zh => "暂停", Self::En => "Pause" }
     }
