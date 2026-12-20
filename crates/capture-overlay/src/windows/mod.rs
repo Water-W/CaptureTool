@@ -75,7 +75,13 @@ pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, Overla
     let _dpi = ThreadDpi::per_monitor()?;
     let mut cursor = POINT::default();
     unsafe { GetCursorPos(&mut cursor)? };
-    let mut state = State::new(bounds, &monitors, request.windows, (cursor.x, cursor.y));
+    let scales = request
+        .captures
+        .iter()
+        .map(|capture| capture.monitor.scale_factor)
+        .collect::<Vec<_>>();
+    let mut state = State::new(bounds, &monitors, request.windows, (cursor.x, cursor.y))
+        .with_scales(scales);
 
     let class = WindowClass::register()?;
     let cursor_shape = Cell::new(IDC_CROSS);
@@ -445,7 +451,7 @@ fn selected_cursor(state: &State<'_>, rect: Rect, point: Point) -> PCWSTR {
         } else {
             IDC_ARROW
         }
-    } else if let Some(handle) = hit_handle(rect, point) {
+    } else if let Some(handle) = hit_handle(rect, point, state.scale_for(rect)) {
         resize_cursor(handle)
     } else if rect.contains(point.0, point.1) {
         IDC_SIZEALL

@@ -146,18 +146,22 @@ impl Toolbar {
         (ToolbarButton::Cancel, 52),
     ];
     const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 46 + 54 + 50 + 50 + 52;
-    const HEIGHT: u32 = 38;
+    const HEIGHT: u32 = 40;
 
-    pub fn new(selection: Rect, bounds: Rect) -> Self {
-        let width = bounds.width.min(Self::TOTAL_WEIGHT);
-        let height = bounds.height.min(Self::HEIGHT);
+    pub fn new(selection: Rect, bounds: Rect, scale: f32) -> Self {
+        let scale = scale.clamp(1.0, 3.0);
+        let scaled_w = (Self::TOTAL_WEIGHT as f32 * scale).round() as u32;
+        let scaled_h = (Self::HEIGHT as f32 * scale).round() as u32;
+        let gap = (10.0 * scale).round() as i64;
+        let width = bounds.width.min(scaled_w);
+        let height = bounds.height.min(scaled_h);
         let x = i64::from(selection.x) + (i64::from(selection.width) - i64::from(width)) / 2;
-        let below = selection.bottom() + 8;
+        let below = selection.bottom() + gap;
         let placed_below = below + i64::from(height) <= bounds.bottom();
         let y = if placed_below {
             below
         } else {
-            i64::from(selection.y) - 8 - i64::from(height)
+            i64::from(selection.y) - gap - i64::from(height)
         };
         Self {
             rect: Rect {
@@ -200,16 +204,20 @@ pub(super) struct StyleBar {
 }
 
 impl StyleBar {
-    const WIDTH: u32 = 286;
-    const HEIGHT: u32 = 34;
+    const WIDTH: u32 = 300;
+    const HEIGHT: u32 = 36;
 
-    pub fn new(toolbar: &Toolbar, bounds: Rect) -> Self {
-        let width = bounds.width.min(Self::WIDTH);
-        let height = bounds.height.min(Self::HEIGHT);
+    pub fn new(toolbar: &Toolbar, bounds: Rect, scale: f32) -> Self {
+        let scale = scale.clamp(1.0, 3.0);
+        let scaled_w = (Self::WIDTH as f32 * scale).round() as u32;
+        let scaled_h = (Self::HEIGHT as f32 * scale).round() as u32;
+        let gap = (8.0 * scale).round() as i64;
+        let width = bounds.width.min(scaled_w);
+        let height = bounds.height.min(scaled_h);
         let x = i64::from(toolbar.rect.x)
             .clamp(i64::from(bounds.x), bounds.right() - i64::from(width));
-        let below = toolbar.rect.bottom() + 6;
-        let above = i64::from(toolbar.rect.y) - 6 - i64::from(height);
+        let below = toolbar.rect.bottom() + gap;
+        let above = i64::from(toolbar.rect.y) - gap - i64::from(height);
         let y = if toolbar.placed_below {
             if below + i64::from(height) <= bounds.bottom() {
                 below
@@ -282,12 +290,13 @@ pub(super) fn handles(rect: Rect) -> [(ResizeHandle, Point); 8] {
     ]
 }
 
-pub(super) fn hit_handle(rect: Rect, point: Point) -> Option<ResizeHandle> {
+pub(super) fn hit_handle(rect: Rect, point: Point, scale: f32) -> Option<ResizeHandle> {
+    let radius = (5.0 * scale.clamp(1.0, 3.0)).round() as u32;
     handles(rect)
         .into_iter()
         .filter_map(|(handle, (x, y))| {
             let (dx, dy) = (point.0.abs_diff(x), point.1.abs_diff(y));
-            (dx <= 5 && dy <= 5).then(|| (dx * dx + dy * dy, handle))
+            (dx <= radius && dy <= radius).then(|| (dx * dx + dy * dy, handle))
         })
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, handle)| handle)
@@ -305,6 +314,7 @@ pub(super) struct State<'a> {
     snap_index: usize,
     bounds: Rect,
     monitors: &'a [Rect],
+    monitor_scales: Vec<f32>,
     windows: &'a [WindowInfo],
     anchor_snap: Option<Rect>,
 }
@@ -323,9 +333,18 @@ impl<'a> State<'a> {
             snap_index: 0,
             bounds,
             monitors,
+            monitor_scales: vec![1.0; monitors.len()],
             windows,
             anchor_snap: None,
         }
+    }
+
+    pub fn with_scales(mut self, scales: Vec<f32>) -> Self {
+        self.monitor_scales = scales
+            .into_iter()
+            .map(|s| if s.is_finite() { s.clamp(1.0, 3.0) } else { 1.0 })
+            .collect();
+        self
     }
 
     pub fn has_snap_cycle(&self) -> bool {
@@ -476,16 +495,21 @@ impl<'a> State<'a> {
         }
     }
 
-    fn monitor_for(&self, rect: Rect) -> Rect {
+    fn monitor_for(&self, rect: Rect) -> (Rect, f32) {
         self.monitors
             .iter()
-            .copied()
-            .filter_map(|monitor| {
+            .enumerate()
+            .filter_map(|(idx, &monitor)| {
                 let overlap = rect.intersect(monitor)?;
-                Some((u64::from(overlap.width) * u64::from(overlap.height), monitor))
+                let scale = self.monitor_scales.get(idx).copied().unwrap_or(1.0);
+                Some((u64::from(overlap.width) * u64::from(overlap.height), monitor, scale))
             })
-            .max_by_key(|(area, _)| *area)
-            .map_or(self.bounds, |(_, monitor)| monitor)
+            .max_by_key(|(area, _, _)| *area)
+            .map_or((self.bounds, 1.0), |(_, monitor, scale)| (monitor, scale))
+    }
+
+    pub fn scale_for(&self, rect: Rect) -> f32 {
+        self.monitor_for(rect).1
     }
 
     pub fn toolbar(&self) -> Option<Toolbar> {
@@ -495,14 +519,16 @@ impl<'a> State<'a> {
             }
             _ => return None,
         };
-        Some(Toolbar::new(rect, self.monitor_for(rect)))
+        let (monitor, scale) = self.monitor_for(rect);
+        Some(Toolbar::new(rect, monitor, scale))
     }
 
     pub fn style_bar(&self) -> Option<StyleBar> {
         self.active_tool?;
         let toolbar = self.toolbar()?;
         let selection = self.selection()?;
-        Some(StyleBar::new(&toolbar, self.monitor_for(selection)))
+        let (monitor, scale) = self.monitor_for(selection);
+        Some(StyleBar::new(&toolbar, monitor, scale))
     }
 
     pub fn toolbar_hit(&self) -> Option<ToolbarButton> {
@@ -645,7 +671,8 @@ impl<'a> State<'a> {
                 if double && inside {
                     return Some(self.confirm(rect, OverlayAction::CopyToClipboard));
                 }
-                if let Some(handle) = hit_handle(rect, point) {
+                let scale = self.scale_for(rect);
+                if let Some(handle) = hit_handle(rect, point, scale) {
                     self.phase = OverlayPhase::Resizing {
                         handle,
                         origin_rect: rect,
@@ -1152,5 +1179,20 @@ mod tests {
         state.right_down((50, 50));
         assert_eq!(state.right_up((50, 50), |_, _| Vec::new()), None);
         assert_eq!(state.phase, OverlayPhase::Hovering);
+    }
+
+    #[test]
+    fn toolbar_and_style_bar_scale_with_monitor_dpi() {
+        let mon_4k = Rect { x: 0, y: 0, width: 3840, height: 2160 };
+        let monitors = [mon_4k];
+        let selection = Rect { x: 400, y: 400, width: 600, height: 400 };
+        let mut state = State::new(mon_4k, &monitors, &[], (500, 500)).with_scales(vec![1.75]);
+        state.phase = OverlayPhase::Selected { rect: selection };
+        state.key(Key::Tool(AnnotationTool::Rect), false);
+        let toolbar = state.toolbar().unwrap();
+        let style_bar = state.style_bar().unwrap();
+        assert_eq!(toolbar.rect.height, 70);
+        assert_eq!(style_bar.rect.height, 63);
+        assert!(toolbar.rect.width > 1000);
     }
 }

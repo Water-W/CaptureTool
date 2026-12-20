@@ -34,8 +34,6 @@ pub(super) struct Graphics {
     d2d: ID2D1Device,
     factory: IDXGIFactory2,
     write: IDWriteFactory,
-    label: IDWriteTextFormat,
-    loupe_label: IDWriteTextFormat,
     round_stroke: ID2D1StrokeStyle1,
 }
 
@@ -63,8 +61,6 @@ impl Graphics {
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = d2d_factory.CreateDevice(&dxgi)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let label = text_format(&write, 12.5, lang)?;
-            let loupe_label = text_format(&write, 11.0, lang)?;
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
@@ -72,12 +68,17 @@ impl Graphics {
                 ..Default::default()
             };
             let round_stroke = d2d_factory.CreateStrokeStyle(&stroke_props, None)?;
-            Ok(Self { lang, d3d, d2d_factory, d2d, factory, write, label, loupe_label, round_stroke })
+            Ok(Self { lang, d3d, d2d_factory, d2d, factory, write, round_stroke })
         }
     }
 
     pub fn view<'a>(&self, hwnd: HWND, capture: &'a MonitorCapture) -> Result<View<'a>, OverlayError> {
         let bounds = capture.monitor.rect;
+        let scale = if capture.monitor.scale_factor.is_finite() {
+            capture.monitor.scale_factor.clamp(1.0, 3.0)
+        } else {
+            1.0
+        };
         let (pixels, stride) = bgra_pixels(&capture.image)?;
         let pitch = u32::try_from(stride)
             .map_err(|_| OverlayError::InvalidCapture("capture row is too wide"))?;
@@ -114,8 +115,11 @@ impl Graphics {
                 &bitmap_properties(D2D1_BITMAP_OPTIONS_NONE),
             )?;
             let brush = context.cast::<ID2D1RenderTarget>()?.CreateSolidColorBrush(&WHITE, None)?;
+            let label = text_format(&self.write, 13.5 * scale, self.lang)?;
+            let loupe_label = text_format(&self.write, 11.5 * scale, self.lang)?;
             Ok(View {
                 lang: self.lang,
+                scale,
                 bounds,
                 d2d_factory: self.d2d_factory.clone(),
                 write: self.write.clone(),
@@ -126,8 +130,8 @@ impl Graphics {
                 round_stroke: self.round_stroke.clone(),
                 pixels,
                 stride,
-                label: self.label.clone(),
-                loupe_label: self.loupe_label.clone(),
+                label,
+                loupe_label,
             })
         }
     }
@@ -210,6 +214,7 @@ unsafe fn annotation_text_format(
 
 pub(super) struct View<'a> {
     lang: Lang,
+    scale: f32,
     bounds: Rect,
     d2d_factory: ID2D1Factory1,
     write: IDWriteFactory,
@@ -511,12 +516,14 @@ impl View<'_> {
             self.fill(edges(0.0, 0.0, w, h), DIM);
         }
 
+        let s = self.scale;
         let border = self.local(selection);
         self.outline(border, CYAN);
         if show_handles {
+            let half = (4.0 * s).round();
             for (_, point) in handles(selection) {
                 let (x, y) = self.local_point(point);
-                let square = edges(x - 4.0, y - 4.0, x + 5.0, y + 5.0);
+                let square = edges(x - half, y - half, x + half + 1.0, y + half + 1.0);
                 self.fill(square, WHITE);
                 self.outline(square, CYAN);
             }
@@ -539,23 +546,25 @@ impl View<'_> {
             } else {
                 format!("{} \u{00D7} {}", selection.width, selection.height)
             };
-            let width = estimate_text_width(&text, 12.5).min(w);
-            let height = 26.0_f32.min(h);
+            let width = (estimate_text_width(&text, 13.5 * s) + 12.0 * s).min(w);
+            let height = (28.0 * s).min(h);
+            let margin = 6.0 * s;
             let x = border.left.clamp(0.0, w - width);
-            let y = if border.top >= height + 6.0 {
-                border.top - height - 6.0
+            let y = if border.top >= height + margin {
+                border.top - height - margin
             } else {
-                border.top + 6.0
+                border.top + margin
             };
             let y = y.clamp(0.0, h - height);
             let pill = edges(x, y, x + width, y + height);
-            self.round(pill, 8.0, PANEL);
+            self.round(pill, 8.0 * s, PANEL);
             self.text(&text, pill, &self.label, WHITE);
         }
     }
 
     fn draw_toolbar(&self, toolbar: &Toolbar, state: &State<'_>, hovered: Option<ToolbarButton>) {
-        self.round(self.local(toolbar.rect), 9.0, PANEL);
+        let s = self.scale;
+        self.round(self.local(toolbar.rect), 9.0 * s, PANEL);
         for (button, bounds) in toolbar.buttons() {
             let area = self.local(bounds);
             if area.right - area.left < 10.0 || area.bottom - area.top < 10.0 {
@@ -568,16 +577,18 @@ impl View<'_> {
             let is_disabled = matches!(button, ToolbarButton::Undo if !state.can_undo())
                 || matches!(button, ToolbarButton::Redo if !state.can_redo());
 
+            let pad_x = 3.0 * s;
+            let pad_y = 4.0 * s;
             if is_active {
                 self.round(
-                    edges(area.left + 3.0, area.top + 4.0, area.right - 3.0, area.bottom - 4.0),
-                    6.0,
+                    edges(area.left + pad_x, area.top + pad_y, area.right - pad_x, area.bottom - pad_y),
+                    6.0 * s,
                     color(0x00B8FF, 0.38),
                 );
             } else if hovered == Some(button) && !is_disabled {
                 self.round(
-                    edges(area.left + 3.0, area.top + 4.0, area.right - 3.0, area.bottom - 4.0),
-                    6.0,
+                    edges(area.left + pad_x, area.top + pad_y, area.right - pad_x, area.bottom - pad_y),
+                    6.0 * s,
                     color(0x00B8FF, 0.22),
                 );
             }
@@ -613,24 +624,30 @@ impl View<'_> {
     }
 
     fn draw_style_bar(&self, bar: &StyleBar, state: &State<'_>, hovered: Option<StyleButton>) {
-        self.round(self.local(bar.rect), 8.0, PANEL);
+        let s = self.scale;
+        self.round(self.local(bar.rect), 8.0 * s, PANEL);
         for (item, bounds) in bar.items() {
             let area = self.local(bounds);
             let cx = (area.left + area.right) * 0.5;
             let cy = (area.top + area.bottom) * 0.5;
             if hovered == Some(item) {
                 self.round(
-                    edges(area.left + 2.0, area.top + 3.0, area.right - 2.0, area.bottom - 3.0),
-                    5.0,
+                    edges(
+                        area.left + 2.0 * s,
+                        area.top + 3.0 * s,
+                        area.right - 2.0 * s,
+                        area.bottom - 3.0 * s,
+                    ),
+                    5.0 * s,
                     color(0xFFFFFF, 0.14),
                 );
             }
             match item {
                 StyleButton::Size(size) => {
                     let radius = match size {
-                        StrokeSize::Small => 3.0,
-                        StrokeSize::Medium => 5.0,
-                        StrokeSize::Large => 7.0,
+                        StrokeSize::Small => 3.0 * s,
+                        StrokeSize::Medium => 5.0 * s,
+                        StrokeSize::Large => 7.0 * s,
                     };
                     let active = state.size == size;
                     let fill = if active { CYAN } else { WHITE };
@@ -639,27 +656,28 @@ impl View<'_> {
                 StyleButton::Color(index) => {
                     let swatch = to_d2d_color(Color::PALETTE[index]);
                     if state.color_index == index {
-                        self.circle(cx, cy, 9.5, WHITE);
+                        self.circle(cx, cy, 9.5 * s, WHITE);
                     }
-                    self.circle(cx, cy, 7.0, swatch);
+                    self.circle(cx, cy, 7.0 * s, swatch);
                 }
             }
         }
     }
 
     fn draw_loupe(&self, views: &[Self], cursor: Point) {
-        const ZOOM: f32 = 12.0;
-        const SIZE: f32 = 11.0 * ZOOM;
-        const INFO: f32 = 22.0;
+        let s = self.scale;
+        let zoom_px = (12.0 * s).round();
+        let size = 11.0 * zoom_px;
+        let info = (24.0 * s).round();
 
         let (w, h) = (self.bounds.width as f32, self.bounds.height as f32);
-        if w < SIZE || h < SIZE + INFO {
+        if w < size || h < size + info {
             return;
         }
         let (cx, cy) = self.local_point(cursor);
-        let x = flip(cx, w, SIZE);
-        let y = flip(cy, h, SIZE + INFO);
-        let zoom = edges(x, y, x + SIZE, y + SIZE);
+        let x = flip(cx, w, size);
+        let y = flip(cy, h, size + info);
+        let zoom = edges(x, y, x + size, y + size);
         self.fill(zoom, BLACK);
 
         let sample = Rect {
@@ -671,10 +689,14 @@ impl View<'_> {
         for view in views {
             if let Some(clip) = view.bounds.intersect(sample) {
                 let src = view.local(clip);
-                let left = x + clip.x.abs_diff(sample.x) as f32 * ZOOM;
-                let top = y + clip.y.abs_diff(sample.y) as f32 * ZOOM;
-                let dest =
-                    edges(left, top, left + clip.width as f32 * ZOOM, top + clip.height as f32 * ZOOM);
+                let left = x + clip.x.abs_diff(sample.x) as f32 * zoom_px;
+                let top = y + clip.y.abs_diff(sample.y) as f32 * zoom_px;
+                let dest = edges(
+                    left,
+                    top,
+                    left + clip.width as f32 * zoom_px,
+                    top + clip.height as f32 * zoom_px,
+                );
                 unsafe {
                     self.target().DrawBitmap(
                         &view.bitmap,
@@ -688,20 +710,22 @@ impl View<'_> {
         }
 
         for i in 1..11 {
-            let offset = i as f32 * ZOOM;
+            let offset = i as f32 * zoom_px;
             let grid = color(0x000000, 0.24);
-            self.fill(edges(x + offset, y, x + offset + 1.0, y + SIZE), grid);
-            self.fill(edges(x, y + offset, x + SIZE, y + offset + 1.0), grid);
+            self.fill(edges(x + offset, y, x + offset + 1.0, y + size), grid);
+            self.fill(edges(x, y + offset, x + size, y + offset + 1.0), grid);
         }
-        let (left, top) = (x + 5.0 * ZOOM, y + 5.0 * ZOOM);
-        self.outline(edges(left, top, left + ZOOM, top + ZOOM), CYAN);
-        self.fill(edges(left + 3.0, top + 6.0, left + 9.0, top + 7.0), WHITE);
-        self.fill(edges(left + 6.0, top + 3.0, left + 7.0, top + 9.0), WHITE);
+        let (left, top) = (x + 5.0 * zoom_px, y + 5.0 * zoom_px);
+        self.outline(edges(left, top, left + zoom_px, top + zoom_px), CYAN);
+        let mid = (zoom_px * 0.5).floor();
+        let arm = (zoom_px * 0.25).max(2.0).floor();
+        self.fill(edges(left + arm, top + mid, left + zoom_px - arm, top + mid + 1.0), WHITE);
+        self.fill(edges(left + mid, top + arm, left + mid + 1.0, top + zoom_px - arm), WHITE);
         self.outline(zoom, CYAN);
 
         let offset = cy as usize * self.stride + cx as usize * 4;
         let bgra = &self.pixels[offset..offset + 4];
-        let strip = edges(x, y + SIZE, x + SIZE, y + SIZE + INFO);
+        let strip = edges(x, y + size, x + size, y + size + info);
         self.fill(strip, PANEL);
         self.text(
             &format!("({}, {}) #{:02X}{:02X}{:02X}", cursor.0, cursor.1, bgra[2], bgra[1], bgra[0]),

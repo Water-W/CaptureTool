@@ -59,6 +59,9 @@ pub(super) fn run(
     }
     let fps = fps.clamp(5, 60);
     let _dpi = ThreadDpi::per_monitor()?;
+    let scale = region_scale(region);
+    let win_w = (BAR_WIDTH as f32 * scale).round() as i32;
+    let win_h = (BAR_HEIGHT as f32 * scale).round() as i32;
 
     let id = NEXT_REC_ID.fetch_add(1, Ordering::Relaxed);
     let bar_class_name = wide_nul(&format!("CaptureToolRecBar_{id}"));
@@ -68,11 +71,11 @@ pub(super) fn run(
     let border_class = WindowClass::register(border_class_name, border_proc)?;
 
     let border_window = create_border_window(&border_class, region)?;
-    let (mut bar_x, mut bar_y) = initial_bar_origin(region);
-    let bar_window = create_bar_window(&bar_class, bar_x, bar_y)?;
+    let (mut bar_x, mut bar_y) = initial_bar_origin(region, win_w, win_h);
+    let bar_window = create_bar_window(&bar_class, bar_x, bar_y, win_w, win_h)?;
     let bar_hwnd_raw = bar_window.0 .0 as isize;
 
-    let renderer = BarRenderer::new(bar_window.0, Lang::detect())?;
+    let renderer = BarRenderer::new(bar_window.0, Lang::detect(), scale, win_w as u32, win_h as u32)?;
     let shared = Arc::new(Shared {
         paused: AtomicBool::new(false),
         stop: AtomicBool::new(false),
@@ -156,7 +159,7 @@ pub(super) fn run(
                         );
                     }
                 } else {
-                    let next_hover = hit_button(lx, ly);
+                    let next_hover = hit_button(lx as f32 / scale, ly as f32 / scale);
                     if next_hover != hovered {
                         hovered = next_hover;
                         let ms = shared.elapsed_ms.load(Ordering::Relaxed);
@@ -167,7 +170,7 @@ pub(super) fn run(
             }
             WM_LBUTTONDOWN => {
                 let (lx, ly) = client_coords(msg.lParam);
-                match hit_button(lx, ly) {
+                match hit_button(lx as f32 / scale, ly as f32 / scale) {
                     Some(BarButton::PauseResume) => {
                         let prev = shared.paused.load(Ordering::SeqCst);
                         shared.paused.store(!prev, Ordering::SeqCst);
@@ -330,24 +333,39 @@ fn record_loop(
     Ok(())
 }
 
-fn initial_bar_origin(region: Rect) -> (i32, i32) {
+fn region_scale(region: Rect) -> f32 {
+    let cx = region.x + (region.width / 2) as i32;
+    let cy = region.y + (region.height / 2) as i32;
+    capture_platform::enumerate_monitors()
+        .ok()
+        .and_then(|mons| {
+            mons.into_iter()
+                .find(|m| m.rect.contains(cx, cy))
+                .map(|m| m.scale_factor)
+        })
+        .filter(|s| s.is_finite())
+        .unwrap_or(1.0)
+        .clamp(1.0, 3.0)
+}
+
+fn initial_bar_origin(region: Rect, win_w: i32, win_h: i32) -> (i32, i32) {
     let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(BAR_WIDTH);
-    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(BAR_HEIGHT);
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(win_w);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(win_h);
 
-    let center_x = i64::from(region.x) + (i64::from(region.width) - i64::from(BAR_WIDTH)) / 2;
+    let center_x = i64::from(region.x) + (i64::from(region.width) - i64::from(win_w)) / 2;
     let below_y = region.bottom() + 10;
-    let above_y = i64::from(region.y) - 10 - i64::from(BAR_HEIGHT);
-    let y = if below_y + i64::from(BAR_HEIGHT) <= i64::from(vy) + i64::from(vh) {
+    let above_y = i64::from(region.y) - 10 - i64::from(win_h);
+    let y = if below_y + i64::from(win_h) <= i64::from(vy) + i64::from(vh) {
         below_y
     } else if above_y >= i64::from(vy) {
         above_y
     } else {
         i64::from(region.y) + 12
     };
-    let x = center_x.clamp(i64::from(vx), i64::from(vx) + i64::from(vw) - i64::from(BAR_WIDTH));
-    let y = y.clamp(i64::from(vy), i64::from(vy) + i64::from(vh) - i64::from(BAR_HEIGHT));
+    let x = center_x.clamp(i64::from(vx), i64::from(vx) + i64::from(vw) - i64::from(win_w));
+    let y = y.clamp(i64::from(vy), i64::from(vy) + i64::from(vh) - i64::from(win_h));
     (x as i32, y as i32)
 }
 
@@ -359,8 +377,7 @@ fn button_rects() -> [(BarButton, (f32, f32, f32, f32)); 3] {
     ]
 }
 
-fn hit_button(x: i32, y: i32) -> Option<BarButton> {
-    let (fx, fy) = (x as f32, y as f32);
+fn hit_button(fx: f32, fy: f32) -> Option<BarButton> {
     button_rects()
         .into_iter()
         .find_map(|(btn, (l, t, r, b))| (fx >= l && fx <= r && fy >= t && fy <= b).then_some(btn))
@@ -406,7 +423,13 @@ fn create_border_window(class: &WindowClass, region: Rect) -> Result<OwnedWindow
     }
 }
 
-fn create_bar_window(class: &WindowClass, x: i32, y: i32) -> Result<OwnedWindow, OverlayError> {
+fn create_bar_window(
+    class: &WindowClass,
+    x: i32,
+    y: i32,
+    win_w: i32,
+    win_h: i32,
+) -> Result<OwnedWindow, OverlayError> {
     unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -415,8 +438,8 @@ fn create_bar_window(class: &WindowClass, x: i32, y: i32) -> Result<OwnedWindow,
             WS_POPUP,
             x,
             y,
-            BAR_WIDTH,
-            BAR_HEIGHT,
+            win_w,
+            win_h,
             None,
             None,
             class.instance,
@@ -528,7 +551,7 @@ struct BarRenderer {
 }
 
 impl BarRenderer {
-    fn new(hwnd: HWND, lang: Lang) -> Result<Self, OverlayError> {
+    fn new(hwnd: HWND, lang: Lang, scale: f32, pixel_w: u32, pixel_h: u32) -> Result<Self, OverlayError> {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let render_props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -537,15 +560,15 @@ impl BarRenderer {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_IGNORE,
             },
-            dpiX: 96.0,
-            dpiY: 96.0,
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
             ..Default::default()
         };
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U {
-                width: BAR_WIDTH as u32,
-                height: BAR_HEIGHT as u32,
+                width: pixel_w,
+                height: pixel_h,
             },
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
