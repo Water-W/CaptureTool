@@ -137,7 +137,8 @@ impl Output {
                 return Ok(None);
             };
             match session.capture(&self.device, &self.context, monitor) {
-                Ok(frame) => return Ok(Some(frame)),
+                Ok(Some(frame)) => return Ok(Some(frame)),
+                Ok(None) => return Ok(None),
                 Err(Error::Windows(error))
                     if error.code() == DXGI_ERROR_ACCESS_LOST && attempt == 0 =>
                 {
@@ -189,39 +190,66 @@ impl Session {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         monitor: &MonitorInfo,
-    ) -> Result<Frame> {
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
-        let timeout_ms = if self.last_frame.is_some() { 0 } else { 40 };
-        let mut acquired = unsafe {
-            self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-        };
-        if acquired.as_ref().is_err_and(|error| error.code() == DXGI_ERROR_WAIT_TIMEOUT) {
-            if let Some(frame) = &self.last_frame {
-                return Ok(frame.clone());
+    ) -> Result<Option<Frame>> {
+        if self.last_frame.is_some() {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            let acquired = unsafe {
+                self.duplication.AcquireNextFrame(0, &mut info, &mut resource)
+            };
+            if acquired.as_ref().is_err_and(|error| error.code() == DXGI_ERROR_WAIT_TIMEOUT) {
+                return Ok(self.last_frame.clone());
             }
-            acquired = unsafe { self.duplication.AcquireNextFrame(40, &mut info, &mut resource) };
-        }
-        acquired?;
-        let lease = AcquiredFrame(Some(&self.duplication));
-        if info.LastPresentTime == 0 {
-            if let Some(frame) = &self.last_frame {
-                // A pointer-only event carries no changes to desktop pixels.
+            acquired?;
+            let lease = AcquiredFrame(Some(&self.duplication));
+            if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+                // Pointer-only update carries no new desktop pixels.
                 lease.release()?;
-                return Ok(frame.clone());
+                return Ok(self.last_frame.clone());
             }
+            let resource = resource.ok_or(Error::Capture("DXGI returned no desktop resource"))?;
+            let texture = resource.cast::<ID3D11Texture2D>()?;
+            let image = read_texture(&mut self.staging, device, context, &texture, self.rotation, monitor)?;
+            let backend = match image.format {
+                PixelFormat::Rgba16Float => CaptureBackendKind::DxgiDdaHdr,
+                _ => CaptureBackendKind::DxgiDdaSdr,
+            };
+            lease.release()?;
+            self.last_frame = Some((image.clone(), backend));
+            return Ok(Some((image, backend)));
         }
 
-        let resource = resource.ok_or(Error::Capture("DXGI returned no desktop resource"))?;
-        let texture = resource.cast::<ID3D11Texture2D>()?;
-        let image = read_texture(&mut self.staging, device, context, &texture, self.rotation, monitor)?;
-        let backend = match image.format {
-            PixelFormat::Rgba16Float => CaptureBackendKind::DxgiDdaHdr,
-            _ => CaptureBackendKind::DxgiDdaSdr,
-        };
-        lease.release()?;
-        self.last_frame = Some((image.clone(), backend));
-        Ok((image, backend))
+        // Fresh DXGI duplication sessions often emit an initial metadata/pointer-only
+        // event (LastPresentTime == 0, AccumulatedFrames == 0) whose surface is still
+        // uninitialized black. Discard those and wait briefly for a real desktop present;
+        // if the desktop is completely static, return None so the caller falls back to GDI.
+        for _ in 0..8 {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            let acquired = unsafe {
+                self.duplication.AcquireNextFrame(35, &mut info, &mut resource)
+            };
+            if acquired.as_ref().is_err_and(|error| error.code() == DXGI_ERROR_WAIT_TIMEOUT) {
+                continue;
+            }
+            acquired?;
+            let lease = AcquiredFrame(Some(&self.duplication));
+            if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
+                lease.release()?;
+                continue;
+            }
+            let resource = resource.ok_or(Error::Capture("DXGI returned no desktop resource"))?;
+            let texture = resource.cast::<ID3D11Texture2D>()?;
+            let image = read_texture(&mut self.staging, device, context, &texture, self.rotation, monitor)?;
+            let backend = match image.format {
+                PixelFormat::Rgba16Float => CaptureBackendKind::DxgiDdaHdr,
+                _ => CaptureBackendKind::DxgiDdaSdr,
+            };
+            lease.release()?;
+            self.last_frame = Some((image.clone(), backend));
+            return Ok(Some((image, backend)));
+        }
+        Ok(None)
     }
 }
 
