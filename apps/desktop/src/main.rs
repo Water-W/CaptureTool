@@ -15,6 +15,8 @@ use capture_platform::{MonitorCapture, MonitorInfo, ScreenCapturer};
 mod capture_now;
 #[cfg(windows)]
 mod tray_windows;
+#[cfg(windows)]
+mod updater_windows;
 
 const USAGE: &str = "Usage: capturetool [--info | --dump <output.png> [--monitor <index>] | --all <dir> | --copy | --capture-now]";
 

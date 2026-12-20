@@ -39,6 +39,7 @@ CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture 
 ## Windows Installer / Windows 安装包
 
 - **直接下载**：前往 [GitHub Releases](https://github.com/Water-W/CaptureTool/releases) 下载 `CaptureTool-Setup-v*-x64.exe`（标准安装程序，支持开始菜单、桌面快捷方式、开机自启与系统卸载）或 `CaptureTool-Portable-v*-x64.zip`（免安装绿色版）。
+- **自动更新**：安装版启动后会自动在后台检测 GitHub Releases 新版本（每 6 小时复查一次），检测到新版本后自动静默升级并重启；也可随时在系统托盘右键菜单点击 **检查更新** 手动触发。
 - **本地打包**：
 
 ```powershell

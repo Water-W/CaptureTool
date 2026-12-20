@@ -20,7 +20,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::capture_now;
+use crate::{capture_now, updater_windows};
 
 const CLASS: PCWSTR = w!("CaptureToolTray");
 const TRAY_NOTIFY: u32 = WM_APP + 10;
@@ -28,7 +28,8 @@ const TRAY_ACTION: u32 = WM_APP + 11;
 const HOTKEY_ID: i32 = 1;
 const MENU_CAPTURE: usize = 1;
 const MENU_FOLDER: usize = 2;
-const MENU_QUIT: usize = 3;
+const MENU_UPDATE: usize = 3;
+const MENU_QUIT: usize = 4;
 
 pub(super) fn run(mut capturer: ScreenCapturer) -> Result<(), Box<dyn Error>> {
     let capturing = Cell::new(false);
@@ -36,6 +37,7 @@ pub(super) fn run(mut capturer: ScreenCapturer) -> Result<(), Box<dyn Error>> {
     let window = Window::new(&class, &capturing)?;
     let hotkey = Hotkey::register(window.0)?;
     let _icon = TrayIcon::add(window.0, hotkey.name)?;
+    updater_windows::spawn_background_updater(window.0);
     println!("CaptureTool is running. Global hotkey is {}.", hotkey.name);
 
     let mut msg = MSG::default();
@@ -58,6 +60,7 @@ pub(super) fn run(mut capturer: ScreenCapturer) -> Result<(), Box<dyn Error>> {
                             eprintln!("capturetool: {error}");
                         }
                     }
+                    Ok(MENU_UPDATE) => updater_windows::spawn_manual_check(window.0),
                     Ok(MENU_QUIT) => return Ok(()),
                     Ok(_) => {}
                     Err(error) => eprintln!("capturetool: {error}"),
@@ -86,25 +89,30 @@ fn capture(capturer: &mut ScreenCapturer, capturing: &Cell<bool>) {
 fn menu(hwnd: HWND, hotkey: &str) -> windows::core::Result<usize> {
     let lang = Lang::detect();
     let menu = Menu(unsafe { CreatePopupMenu()? });
-    let (capture_text, folder_text, quit_text) = match lang {
+    let ver = updater_windows::CURRENT_VERSION;
+    let (capture_text, folder_text, update_text, quit_text) = match lang {
         Lang::Zh => (
             format!("截图 ({hotkey})"),
             "打开截图文件夹",
+            format!("检查更新 (v{ver})"),
             "退出 CaptureTool",
         ),
         Lang::En => (
             format!("Capture Screen ({hotkey})"),
             "Open Screenshots Folder",
+            format!("Check for Updates (v{ver})"),
             "Quit CaptureTool",
         ),
     };
     let label = capture_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let folder = folder_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let update = update_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let quit = quit_text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut cursor = POINT::default();
     unsafe {
         AppendMenuW(menu.0, MF_STRING, MENU_CAPTURE, PCWSTR(label.as_ptr()))?;
         AppendMenuW(menu.0, MF_STRING, MENU_FOLDER, PCWSTR(folder.as_ptr()))?;
+        AppendMenuW(menu.0, MF_STRING, MENU_UPDATE, PCWSTR(update.as_ptr()))?;
         AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(menu.0, MF_STRING, MENU_QUIT, PCWSTR(quit.as_ptr()))?;
         GetCursorPos(&mut cursor)?;
