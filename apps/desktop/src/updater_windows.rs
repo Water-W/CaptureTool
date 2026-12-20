@@ -11,19 +11,20 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, WinHttpSetOption, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PostMessageW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, WM_CLOSE,
 };
 
-const REPO_LATEST_API: &str = "https://api.github.com/repos/Water-W/CaptureTool/releases/latest";
+const REPO_LATEST_WEB: &str = "https://github.com/Water-W/CaptureTool/releases/latest";
+const REPO_DOWNLOAD_BASE: &str = "https://github.com/Water-W/CaptureTool/releases/download";
 pub(super) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const INITIAL_DELAY: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const MAX_API_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
 
 static CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -95,28 +96,25 @@ enum UpdateStatus {
 }
 
 fn try_update(hwnd_raw: isize) -> Result<UpdateStatus, Box<dyn Error>> {
-    let json_bytes = http_get_bytes(
-        REPO_LATEST_API,
-        Some("Accept: application/vnd.github+json\r\n"),
-        MAX_API_BYTES,
-    )?;
-    let json = String::from_utf8(json_bytes)?;
-    let Some((tag, download_url)) = extract_release_info(&json) else {
+    let Some(tag) = fetch_latest_tag()? else {
         return Ok(UpdateStatus::UpToDate);
     };
     if !is_newer(&tag, CURRENT_VERSION) {
         return Ok(UpdateStatus::UpToDate);
     }
 
+    let safe_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let download_url =
+        format!("{REPO_DOWNLOAD_BASE}/{safe_tag}/CaptureTool-Setup-{safe_tag}-x64.exe");
+
     let installer_bytes = http_get_bytes(&download_url, None, MAX_INSTALLER_BYTES)?;
     if installer_bytes.len() < 64 || &installer_bytes[0..2] != b"MZ" {
         return Err("downloaded installer is not a valid Windows executable".into());
     }
 
-    let safe_tag: String = tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
     let installer_path: PathBuf =
         std::env::temp_dir().join(format!("CaptureTool-Setup-{safe_tag}-x64.exe"));
     fs::write(&installer_path, &installer_bytes)?;
@@ -135,6 +133,19 @@ fn try_update(hwnd_raw: isize) -> Result<UpdateStatus, Box<dyn Error>> {
         let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     Ok(UpdateStatus::Installing(tag))
+}
+
+fn fetch_latest_tag() -> Result<Option<String>, Box<dyn Error>> {
+    let location = http_head_redirect_location(REPO_LATEST_WEB)?;
+    Ok(location.and_then(|loc| extract_tag_from_location(&loc)))
+}
+
+fn extract_tag_from_location(location: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let pos = location.find(marker)?;
+    let tail = &location[pos + marker.len()..];
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    (!tag.is_empty()).then(|| tag.to_owned())
 }
 
 fn is_dev_build_path() -> bool {
@@ -175,65 +186,79 @@ fn is_newer(latest: &str, current: &str) -> bool {
     }
 }
 
-fn extract_release_info(json: &str) -> Option<(String, String)> {
-    let tag = find_json_string_field(json, "tag_name")?;
-    let mut rest = json;
-    let mut installer_url = None;
-    while let Some(pos) = rest.find("\"browser_download_url\"") {
-        rest = &rest[pos + "\"browser_download_url\"".len()..];
-        if let Some(url) = parse_json_string_after_colon(rest) {
-            let lower = url.to_ascii_lowercase();
-            if lower.contains("capturetool-setup") && lower.ends_with(".exe") {
-                installer_url = Some(url);
-                break;
-            }
-        }
+fn http_head_redirect_location(url: &str) -> Result<Option<String>, Box<dyn Error>> {
+    let (host_w, path_w, port, secure) = crack_url(url)?;
+    let agent_w = wide_nul(&format!("CaptureTool/{CURRENT_VERSION}"));
+    let session = HttpHandle::new(unsafe {
+        WinHttpOpen(
+            PCWSTR(agent_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    })?;
+    let connect = HttpHandle::new(unsafe {
+        WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0)
+    })?;
+    let head_w = wide_nul("HEAD");
+    let flags = if secure { WINHTTP_FLAG_SECURE } else { Default::default() };
+    let request = HttpHandle::new(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(head_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    })?;
+    let disable_redirects = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+    unsafe {
+        WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&disable_redirects),
+        )?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
     }
-    Some((tag, installer_url?))
+
+    let mut status_code: u32 = 0;
+    let mut status_size = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_size,
+            std::ptr::null_mut(),
+        )?;
+    }
+    if !(300..400).contains(&status_code) {
+        return Err(format!("HTTP {status_code} from {url}").into());
+    }
+
+    let mut loc_buf = vec![0u16; 1024];
+    let mut loc_bytes = (loc_buf.len() * 2) as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr().cast()),
+            &mut loc_bytes,
+            std::ptr::null_mut(),
+        )?;
+    }
+    let units = (loc_bytes as usize) / 2;
+    let loc = String::from_utf16_lossy(&loc_buf[..units.min(loc_buf.len())]);
+    Ok(Some(loc.trim_end_matches('\0').to_owned()))
 }
 
-fn find_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    parse_json_string_after_colon(&json[pos + needle.len()..])
-}
-
-fn parse_json_string_after_colon(s: &str) -> Option<String> {
-    let after_colon = s.trim_start().strip_prefix(':')?.trim_start();
-    let mut chars = after_colon.chars();
-    if chars.next()? != '"' {
-        return None;
-    }
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in chars {
-        if escaped {
-            match ch {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn http_get_bytes(
-    url: &str,
-    extra_headers: Option<&str>,
-    max_bytes: usize,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+fn crack_url(url: &str) -> Result<(Vec<u16>, Vec<u16>, u16, bool), Box<dyn Error>> {
     let url_w = wide_nul(url);
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
@@ -245,20 +270,26 @@ fn http_get_bytes(
         dwUrlPathLength: path_buf.len() as u32,
         ..Default::default()
     };
-
     unsafe {
         WinHttpCrackUrl(&url_w[..url_w.len() - 1], 0, &mut comps)?;
     }
-
-    let host_len = comps.dwHostNameLength as usize;
-    let path_len = comps.dwUrlPathLength as usize;
-    let mut host_w = host_buf[..host_len].to_vec();
+    let mut host_w = host_buf[..comps.dwHostNameLength as usize].to_vec();
     host_w.push(0);
-    let mut path_w = path_buf[..path_len].to_vec();
+    let mut path_w = path_buf[..comps.dwUrlPathLength as usize].to_vec();
     if path_w.is_empty() {
         path_w.push(u16::from(b'/'));
     }
     path_w.push(0);
+    let secure = comps.nPort == 443 || url.starts_with("https://");
+    Ok((host_w, path_w, comps.nPort, secure))
+}
+
+fn http_get_bytes(
+    url: &str,
+    extra_headers: Option<&str>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (host_w, path_w, port, secure) = crack_url(url)?;
 
     let agent_w = wide_nul(&format!("CaptureTool/{CURRENT_VERSION}"));
     let session = HttpHandle::new(unsafe {
@@ -272,11 +303,11 @@ fn http_get_bytes(
     })?;
 
     let connect = HttpHandle::new(unsafe {
-        WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), comps.nPort, 0)
+        WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0)
     })?;
 
     let get_w = wide_nul("GET");
-    let flags = if comps.nPort == 443 || url.starts_with("https://") {
+    let flags = if secure {
         WINHTTP_FLAG_SECURE
     } else {
         Default::default()
@@ -389,19 +420,18 @@ mod tests {
     }
 
     #[test]
-    fn extracts_tag_and_setup_exe_from_github_release_json() {
-        let sample = r#"{
-            "tag_name": "v0.1.2",
-            "assets": [
-                {"name": "CaptureTool-Portable-v0.1.2-x64.zip", "browser_download_url": "https://github.com/Water-W/CaptureTool/releases/download/v0.1.2/CaptureTool-Portable-v0.1.2-x64.zip"},
-                {"name": "CaptureTool-Setup-v0.1.2-x64.exe", "browser_download_url": "https://github.com/Water-W/CaptureTool/releases/download/v0.1.2/CaptureTool-Setup-v0.1.2-x64.exe"}
-            ]
-        }"#;
-        let (tag, url) = extract_release_info(sample).expect("parse release info");
-        assert_eq!(tag, "v0.1.2");
+    fn extracts_tag_from_github_latest_redirect_location() {
         assert_eq!(
-            url,
-            "https://github.com/Water-W/CaptureTool/releases/download/v0.1.2/CaptureTool-Setup-v0.1.2-x64.exe"
+            extract_tag_from_location("https://github.com/Water-W/CaptureTool/releases/tag/v0.1.6"),
+            Some("v0.1.6".to_owned()),
+        );
+        assert_eq!(
+            extract_tag_from_location("https://github.com/Water-W/CaptureTool/releases/tag/v1.2.3?foo=1"),
+            Some("v1.2.3".to_owned()),
+        );
+        assert_eq!(
+            extract_tag_from_location("https://github.com/Water-W/CaptureTool/releases"),
+            None,
         );
     }
 }
