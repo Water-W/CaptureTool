@@ -192,12 +192,46 @@ impl CapturedImage {
         Ok(bytes)
     }
 
-    /// Encodes a packed DIB without a BITMAPFILEHEADER.
+    /// Encodes a standard 40-byte `BITMAPINFOHEADER` (`CF_DIB`, `BI_RGB`) without
+    /// a `BITMAPFILEHEADER`. Maximally compatible across Windows apps without
+    /// relying on `user32` `CF_DIBV5 -> CF_DIB` synthesis.
+    pub fn encode_dib(&self) -> Result<Vec<u8>> {
+        const HEADER_SIZE: u32 = 40;
+        const BI_RGB: u32 = 0;
+
+        let rgba = self.rgba_for_export()?;
+        let width = i32::try_from(rgba.width).map_err(|_| Error::InvalidImage("DIB width"))?;
+        let height = i32::try_from(rgba.height).map_err(|_| Error::InvalidImage("DIB height"))?;
+        let pixel_size = u32::try_from(rgba.stride * rgba.height as usize)
+            .map_err(|_| Error::InvalidImage("DIB pixel size"))?;
+        let total_size = HEADER_SIZE
+            .checked_add(pixel_size)
+            .ok_or(Error::InvalidImage("DIB size overflow"))?;
+        let mut dib = Vec::with_capacity(total_size as usize);
+        dib.extend_from_slice(&HEADER_SIZE.to_le_bytes());
+        dib.extend_from_slice(&width.to_le_bytes());
+        dib.extend_from_slice(&height.to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        for field in [BI_RGB, pixel_size, 0, 0, 0, 0] {
+            dib.extend_from_slice(&field.to_le_bytes());
+        }
+        for row in rgba.rows(rgba.stride).rev() {
+            for pixel in row.chunks_exact(4) {
+                dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+        Ok(dib)
+    }
+
+    /// Encodes a packed `BITMAPV5HEADER` (`CF_DIBV5`, `BI_RGB`, `LCS_SRGB`) without
+    /// a `BITMAPFILEHEADER`. Uses `BI_RGB` and omits embedded ICC payloads here
+    /// (ICC is preserved losslessly in the companion `PNG` clipboard format) to
+    /// avoid third-party `BI_BITFIELDS` / `PROFILE_EMBEDDED` pixel-offset bugs.
     pub fn encode_dib_v5(&self) -> Result<Vec<u8>> {
         const HEADER_SIZE: u32 = 124;
-        const BI_BITFIELDS: u32 = 3;
+        const BI_RGB: u32 = 0;
         const LCS_SRGB: u32 = 0x7352_4742;
-        const PROFILE_EMBEDDED: u32 = 0x4D42_4544;
         const LCS_GM_IMAGES: u32 = 4;
 
         let rgba = self.rgba_for_export()?;
@@ -205,14 +239,8 @@ impl CapturedImage {
         let height = i32::try_from(rgba.height).map_err(|_| Error::InvalidImage("DIB height"))?;
         let pixel_size = u32::try_from(rgba.stride * rgba.height as usize)
             .map_err(|_| Error::InvalidImage("DIB pixel size"))?;
-        let pixel_end = HEADER_SIZE
+        let total_size = HEADER_SIZE
             .checked_add(pixel_size)
-            .ok_or(Error::InvalidImage("DIB size overflow"))?;
-        let profile = rgba.icc_profile.as_deref().unwrap_or_default();
-        let profile_size =
-            u32::try_from(profile.len()).map_err(|_| Error::InvalidImage("DIB profile size"))?;
-        let total_size = pixel_end
-            .checked_add(profile_size)
             .ok_or(Error::InvalidImage("DIB size overflow"))?;
         let mut dib = Vec::with_capacity(total_size as usize);
         dib.extend_from_slice(&HEADER_SIZE.to_le_bytes());
@@ -221,29 +249,23 @@ impl CapturedImage {
         dib.extend_from_slice(&1u16.to_le_bytes());
         dib.extend_from_slice(&32u16.to_le_bytes());
         for field in [
-            BI_BITFIELDS,
+            BI_RGB,
             pixel_size,
             0, 0, 0, 0, // Resolution and palette counts.
             0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000,
-            if profile.is_empty() { LCS_SRGB } else { PROFILE_EMBEDDED },
+            LCS_SRGB,
         ] {
             dib.extend_from_slice(&field.to_le_bytes());
         }
-        dib.resize(108, 0); // Color endpoints and gamma are unused for these color space types.
-        for field in [
-            LCS_GM_IMAGES,
-            if profile.is_empty() { 0 } else { pixel_end },
-            profile_size,
-            0,
-        ] {
+        dib.resize(108, 0); // Color endpoints and gamma are unused for LCS_SRGB.
+        for field in [LCS_GM_IMAGES, 0, 0, 0] {
             dib.extend_from_slice(&field.to_le_bytes());
         }
         for row in rgba.rows(rgba.stride).rev() {
             for pixel in row.chunks_exact(4) {
-                dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
             }
         }
-        dib.extend_from_slice(profile);
         Ok(dib)
     }
 

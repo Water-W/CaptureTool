@@ -17,6 +17,7 @@ use capture_core::CapturedImage;
 
 use crate::{Error, Result};
 
+const CF_DIB: u32 = 8;
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 
@@ -29,13 +30,15 @@ pub(crate) fn copy_image_to_clipboard(image: &CapturedImage, png_bytes: &[u8]) -
         return Err(WinError::from_win32().into());
     }
     let png = ClipboardMemory::new(png_bytes)?;
-    let dib = ClipboardMemory::new(&image.encode_dib_v5()?)?;
+    let dib = ClipboardMemory::new(&image.encode_dib()?)?;
+    let dib_v5 = ClipboardMemory::new(&image.encode_dib_v5()?)?;
     // EmptyClipboard requires a real owner HWND for subsequent SetClipboardData calls.
     let owner = ClipboardOwner::new()?;
     let _clipboard = OpenClipboardGuard::open(owner.0)?;
     unsafe { EmptyClipboard()? };
     png.publish(png_format)?;
-    dib.publish(CF_DIBV5)?;
+    dib.publish(CF_DIB)?;
+    dib_v5.publish(CF_DIBV5)?;
     Ok(())
 }
 

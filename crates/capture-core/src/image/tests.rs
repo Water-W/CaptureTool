@@ -115,19 +115,26 @@ fn png_round_trips_padded_rgba_and_embeds_icc() {
 }
 
 #[test]
-fn dib_v5_has_bottom_up_bgra_masks_and_embedded_profile_offset() {
-    let dib = image(PixelFormat::Rgba8).encode_dib_v5().unwrap();
-    let field = |offset| u32::from_le_bytes(dib[offset..offset + 4].try_into().unwrap());
-    assert_eq!(field(0), 124);
-    assert_eq!(field(4), 2);
-    assert_eq!(field(8), 2);
-    assert_eq!(field(16), 3);
-    assert_eq!(field(20), 16);
-    assert_eq!(field(40), 0x00ff_0000);
-    assert_eq!(field(52), 0xff00_0000);
-    assert_eq!(field(56), 0x4d42_4544);
-    assert_eq!(field(112), 140);
-    assert_eq!(field(116), 4);
-    assert_eq!(&dib[124..140], &[9, 8, 7, 2, 12, 11, 10, 3, 3, 2, 1, 0, 6, 5, 4, 1]);
-    assert_eq!(&dib[140..], &[1, 2, 3, 4]);
+fn dib_and_dib_v5_use_bi_rgb_bottom_up_bgra_without_offset_hazards() {
+    let dib = image(PixelFormat::Rgba8).encode_dib().unwrap();
+    let field = |buf: &[u8], offset: usize| {
+        u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    };
+    assert_eq!(field(&dib, 0), 40);
+    assert_eq!(field(&dib, 4), 2);
+    assert_eq!(field(&dib, 8), 2);
+    assert_eq!(field(&dib, 16), 0); // BI_RGB
+    assert_eq!(field(&dib, 20), 16);
+    assert_eq!(&dib[40..], &[9, 8, 7, 255, 12, 11, 10, 255, 3, 2, 1, 255, 6, 5, 4, 255]);
+
+    let dib5 = image(PixelFormat::Rgba8).encode_dib_v5().unwrap();
+    assert_eq!(field(&dib5, 0), 124);
+    assert_eq!(field(&dib5, 4), 2);
+    assert_eq!(field(&dib5, 8), 2);
+    assert_eq!(field(&dib5, 16), 0); // BI_RGB
+    assert_eq!(field(&dib5, 20), 16);
+    assert_eq!(field(&dib5, 56), 0x7352_4742); // LCS_SRGB
+    assert_eq!(field(&dib5, 112), 0);
+    assert_eq!(field(&dib5, 116), 0);
+    assert_eq!(&dib5[124..], &[9, 8, 7, 255, 12, 11, 10, 255, 3, 2, 1, 255, 6, 5, 4, 255]);
 }
