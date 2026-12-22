@@ -22,6 +22,7 @@ CaptureTool is a cross-platform (Windows / macOS / Android) Rust screen capture 
 - `5` / `T`：文字标注（Text，支持中文输入法、`Shift+Enter` 换行、`Enter` 提交）
 - `Ctrl+Z` / `Ctrl+Y`（或 `Ctrl+Shift+Z`）：撤销 / 重做
 - 滚轮：标注工具激活时调节线宽 / 马赛克块大小 / 字号；右键智能圈选后循环切换对齐候选框（显示 `1/N`）
+- 按住 `Shift` 拖框或调节选区边框：实时磁吸对齐最近的视觉边缘与窗口边界（带青色磁吸参考线）
 - `P`：贴图置顶（Pin to Screen）
 - `V`：区域录屏（Record Screen，导出原生 H.264 `.mp4` 到 `Pictures\CaptureTool`，悬浮控制条支持暂停/继续/停止/取消且自动排除在录制画面外）
 - `L`：长截屏（滚动截图，支持自动滚动与手动滚轮拼接、自动去重固定顶栏/底栏与滚动条，完成后自动无损复制到剪贴板并保存 PNG）

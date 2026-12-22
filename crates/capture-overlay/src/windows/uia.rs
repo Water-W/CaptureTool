@@ -64,7 +64,7 @@ pub(super) fn snap_candidates_uia(
         return Vec::new();
     };
 
-    let deadline = Instant::now() + Duration::from_millis(20);
+    let deadline = Instant::now() + Duration::from_millis(25);
     let mut visited = 0usize;
     let mut fine_hits: Vec<Rect> = Vec::new();
     let mut container_hits: Vec<Rect> = Vec::new();
@@ -113,7 +113,7 @@ fn collect_intersecting(
     fine_hits: &mut Vec<Rect>,
     container_hits: &mut Vec<Rect>,
 ) {
-    if depth > 7 || *visited >= 180 || Instant::now() >= deadline {
+    if depth > 24 || *visited >= 260 || Instant::now() >= deadline {
         return;
     }
     *visited += 1;
@@ -147,7 +147,7 @@ fn collect_intersecting(
                 container_hits,
             );
             sibling_count += 1;
-            if sibling_count >= 48 || *visited >= 180 || Instant::now() >= deadline {
+            if sibling_count >= 64 || *visited >= 260 || Instant::now() >= deadline {
                 break;
             }
             match unsafe { walker.GetNextSiblingElement(&child) } {
@@ -162,11 +162,11 @@ fn collect_intersecting(
         return;
     }
 
-    // If this element has meaningful overlap with the lasso (>= 25% of element
-    // or >= 25% of lasso) and isn't wildly larger than the lasso, record it.
-    let covers_enough = overlap_area.saturating_mul(4) >= elem_area
-        || overlap_area.saturating_mul(4) >= lasso_area;
-    if covers_enough && elem_area <= lasso_area.saturating_mul(4) {
+    // If this element has meaningful overlap with the lasso (>= 30% of element
+    // or >= 30% of lasso) and isn't wildly larger than the lasso, record it.
+    let covers_enough = overlap_area.saturating_mul(10) >= elem_area.saturating_mul(3)
+        || overlap_area.saturating_mul(10) >= lasso_area.saturating_mul(3);
+    if covers_enough && elem_area <= lasso_area.saturating_mul(25) / 10 {
         if fine_hits.len() == before_fine {
             fine_hits.push(rect);
         } else {
@@ -204,7 +204,7 @@ fn union_rects(rects: &[Rect]) -> Option<Rect> {
 fn is_reasonable_snap(candidate: Rect, lasso: Rect) -> bool {
     let cand_area = u64::from(candidate.width) * u64::from(candidate.height);
     let lasso_area = (u64::from(lasso.width) * u64::from(lasso.height)).max(1);
-    cand_area >= lasso_area / 4 && cand_area <= lasso_area.saturating_mul(5)
+    cand_area >= lasso_area / 3 && cand_area <= lasso_area.saturating_mul(25) / 10
 }
 
 struct ComGuard(bool);

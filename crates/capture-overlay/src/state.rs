@@ -309,6 +309,8 @@ pub(super) struct State<'a> {
     pub color_index: usize,
     pub size: StrokeSize,
     pub annotations: Vec<Annotation>,
+    pub magnetic_active: bool,
+    pub magnetic_guides: (Option<i32>, Option<i32>),
     redo_stack: Vec<Annotation>,
     snap_candidates: Vec<Rect>,
     snap_index: usize,
@@ -328,6 +330,8 @@ impl<'a> State<'a> {
             color_index: 0,
             size: StrokeSize::Medium,
             annotations: Vec::new(),
+            magnetic_active: false,
+            magnetic_guides: (None, None),
             redo_stack: Vec::new(),
             snap_candidates: Vec::new(),
             snap_index: 0,
@@ -775,6 +779,8 @@ impl<'a> State<'a> {
     }
 
     pub fn mouse_move(&mut self, point: Point) {
+        self.magnetic_active = false;
+        self.magnetic_guides = (None, None);
         self.cursor = point;
         match &mut self.phase {
             OverlayPhase::DraggingNew { anchor_x, anchor_y, current_x, current_y, moved } => {
@@ -799,8 +805,87 @@ impl<'a> State<'a> {
         }
     }
 
+    /// Moves the pointer with optional magnetic edge snapping (e.g. when Shift is held)
+    /// during `DraggingNew` or `Resizing`. `snap_x(target_x, y_min, y_max)` and
+    /// `snap_y(target_y, x_min, x_max)` return the nearest visual/window edge coordinate.
+    pub fn mouse_move_magnetic<FX, FY>(
+        &mut self,
+        point: Point,
+        magnetic: bool,
+        snap_x: FX,
+        snap_y: FY,
+    ) where
+        FX: Fn(i32, i32, i32) -> Option<i32>,
+        FY: Fn(i32, i32, i32) -> Option<i32>,
+    {
+        if !magnetic {
+            self.mouse_move(point);
+            return;
+        }
+        match self.phase {
+            OverlayPhase::DraggingNew { anchor_x, anchor_y, .. } => {
+                let y_min = anchor_y.min(point.1).saturating_sub(32);
+                let y_max = anchor_y.max(point.1).saturating_add(32);
+                let x_min = anchor_x.min(point.0).saturating_sub(32);
+                let x_max = anchor_x.max(point.0).saturating_add(32);
+                let sx = snap_x(point.0, y_min, y_max);
+                let sy = snap_y(point.1, x_min, x_max);
+                let snapped_pt = (sx.unwrap_or(point.0), sy.unwrap_or(point.1));
+                self.mouse_move(snapped_pt);
+                self.magnetic_active = true;
+                self.magnetic_guides = (sx, sy);
+            }
+            OverlayPhase::Resizing { handle, origin_rect, anchor_x, anchor_y } => {
+                use ResizeHandle::*;
+                let (dx, dy) = delta(point, (anchor_x, anchor_y));
+                let mut adj = point;
+                let mut gx = None;
+                let mut gy = None;
+
+                let y0 = origin_rect.y;
+                let y1 = (origin_rect.bottom() - 1) as i32;
+                let x0 = origin_rect.x;
+                let x1 = (origin_rect.right() - 1) as i32;
+
+                if matches!(handle, NorthWest | West | SouthWest) {
+                    let target_x = (i64::from(origin_rect.x) + dx) as i32;
+                    if let Some(sx) = snap_x(target_x, y0, y1) {
+                        adj.0 = anchor_x + (sx - origin_rect.x);
+                        gx = Some(sx);
+                    }
+                } else if matches!(handle, NorthEast | East | SouthEast) {
+                    let target_x = (origin_rect.right() + dx) as i32;
+                    if let Some(sx) = snap_x(target_x, y0, y1) {
+                        adj.0 = anchor_x + (sx - origin_rect.right() as i32);
+                        gx = Some(sx);
+                    }
+                }
+
+                if matches!(handle, NorthWest | North | NorthEast) {
+                    let target_y = (i64::from(origin_rect.y) + dy) as i32;
+                    if let Some(sy) = snap_y(target_y, x0, x1) {
+                        adj.1 = anchor_y + (sy - origin_rect.y);
+                        gy = Some(sy);
+                    }
+                } else if matches!(handle, SouthWest | South | SouthEast) {
+                    let target_y = (origin_rect.bottom() + dy) as i32;
+                    if let Some(sy) = snap_y(target_y, x0, x1) {
+                        adj.1 = anchor_y + (sy - origin_rect.bottom() as i32);
+                        gy = Some(sy);
+                    }
+                }
+
+                self.cursor = adj;
+                self.magnetic_active = true;
+                self.magnetic_guides = (gx, gy);
+            }
+            _ => self.mouse_move(point),
+        }
+    }
+
     pub fn left_up(&mut self, point: Point) {
-        self.mouse_move(point);
+        let final_pt = if self.magnetic_active { self.cursor } else { point };
+        self.mouse_move(final_pt);
         if matches!(self.phase, OverlayPhase::Drawing { .. }) {
             if let OverlayPhase::Drawing { selection, tool, anchor, current, points } =
                 std::mem::replace(&mut self.phase, OverlayPhase::Hovering)
@@ -867,6 +952,8 @@ impl<'a> State<'a> {
         self.redo_stack.clear();
         self.snap_candidates.clear();
         self.anchor_snap = None;
+        self.magnetic_active = false;
+        self.magnetic_guides = (None, None);
         None
     }
 

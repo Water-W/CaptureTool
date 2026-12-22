@@ -32,10 +32,229 @@ pub fn snap_lasso_bgra(
     }
 
     if let Some(cards_union) = detect_touched_cards_bgra(bgra, width, height, stride, origin, lasso, aabb) {
-        return Some(cards_union);
+        let img_area = u64::from(width) * u64::from(height);
+        let aabb_area = u64::from(aabb.width) * u64::from(aabb.height);
+        let card_area = u64::from(cards_union.width) * u64::from(cards_union.height);
+        let is_box_lasso = aabb.width >= 60 && aabb.height >= 60;
+        let exploded = card_area > img_area.saturating_mul(65) / 100
+            || (is_box_lasso && card_area > aabb_area.saturating_mul(3));
+        if !exploded && card_area >= aabb_area / 4 {
+            return Some(cards_union);
+        }
+    }
+
+    if let Some(refined) = refine_rect_edges_bgra(bgra, width, height, stride, origin, aabb, 32) {
+        return Some(refined);
     }
 
     fallback_perimeter_snap(bgra, stride, image_bounds, origin, aabb)
+}
+
+/// Snaps a vertical edge (`target_x`) to the strongest sharp vertical contrast
+/// line in `bgra` within `[target_x - radius, target_x + radius]` over rows
+/// `[y_min, y_max]`. Uses 1D horizontal gradient projection + edge-continuity
+/// scoring so real panel/card/image borders win over text or texture noise.
+pub fn snap_edge_x_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    origin: (i32, i32),
+    target_x: i32,
+    y_min: i32,
+    y_max: i32,
+    radius: i32,
+) -> Option<i32> {
+    if width < 4 || height < 4 || radius <= 0 {
+        return None;
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let local_x = target_x - origin.0;
+    let x0 = (local_x - radius).max(1);
+    let x1 = (local_x + radius).min(w - 2);
+    if x0 > x1 {
+        return None;
+    }
+    let ly0 = (y_min - origin.1).clamp(0, h - 1);
+    let ly1 = (y_max - origin.1).clamp(0, h - 1);
+    if ly1 < ly0 + 6 {
+        return None;
+    }
+    if (ly1 as usize) * stride + ((x1 + 1) as usize) * 4 >= bgra.len() {
+        return None;
+    }
+
+    let span = (ly1 - ly0 + 1) as usize;
+    let y_step = if span > 240 { 3 } else if span > 100 { 2 } else { 1 };
+    let count = (x1 - x0 + 1) as usize;
+    let mut scores = vec![0.0f32; count];
+
+    for (idx, x) in (x0..=x1).enumerate() {
+        let mut grad_sum = 0u64;
+        let mut strong_hits = 0u64;
+        let mut samples = 0u64;
+        let mut y = ly0;
+        while y <= ly1 {
+            let row = (y as usize) * stride;
+            let off_l = row + ((x - 1) as usize) * 4;
+            let off_r = row + (x as usize) * 4;
+            let d = bgra_max_diff(bgra, off_l, off_r);
+            grad_sum += u64::from(d);
+            if d >= 14 {
+                strong_hits += 1;
+            }
+            samples += 1;
+            y += y_step;
+        }
+        if samples > 0 {
+            let mean_grad = grad_sum as f32 / samples as f32;
+            let continuity = strong_hits as f32 / samples as f32;
+            // Require both noticeable contrast and reasonable vertical continuity.
+            if mean_grad >= 8.0 && continuity >= 0.35 {
+                scores[idx] = mean_grad * (0.4 + 0.6 * continuity);
+            }
+        }
+    }
+
+    pick_best_edge_peak(&scores, x0, local_x, radius).map(|lx| origin.0 + lx)
+}
+
+/// Snaps a horizontal edge (`target_y`) to the strongest sharp horizontal contrast
+/// line in `bgra` within `[target_y - radius, target_y + radius]` over columns
+/// `[x_min, x_max]`.
+pub fn snap_edge_y_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    origin: (i32, i32),
+    target_y: i32,
+    x_min: i32,
+    x_max: i32,
+    radius: i32,
+) -> Option<i32> {
+    if width < 4 || height < 4 || radius <= 0 {
+        return None;
+    }
+    let w = width as i32;
+    let h = height as i32;
+    let local_y = target_y - origin.1;
+    let y0 = (local_y - radius).max(1);
+    let y1 = (local_y + radius).min(h - 2);
+    if y0 > y1 {
+        return None;
+    }
+    let lx0 = (x_min - origin.0).clamp(0, w - 1);
+    let lx1 = (x_max - origin.0).clamp(0, w - 1);
+    if lx1 < lx0 + 6 {
+        return None;
+    }
+    if ((y1 + 1) as usize) * stride + (lx1 as usize) * 4 + 3 >= bgra.len() {
+        return None;
+    }
+
+    let span = (lx1 - lx0 + 1) as usize;
+    let x_step = if span > 240 { 3 } else if span > 100 { 2 } else { 1 };
+    let count = (y1 - y0 + 1) as usize;
+    let mut scores = vec![0.0f32; count];
+
+    for (idx, y) in (y0..=y1).enumerate() {
+        let row_prev = ((y - 1) as usize) * stride;
+        let row_curr = (y as usize) * stride;
+        let mut grad_sum = 0u64;
+        let mut strong_hits = 0u64;
+        let mut samples = 0u64;
+        let mut x = lx0;
+        while x <= lx1 {
+            let dx = (x as usize) * 4;
+            let d = bgra_max_diff(bgra, row_prev + dx, row_curr + dx);
+            grad_sum += u64::from(d);
+            if d >= 14 {
+                strong_hits += 1;
+            }
+            samples += 1;
+            x += x_step;
+        }
+        if samples > 0 {
+            let mean_grad = grad_sum as f32 / samples as f32;
+            let continuity = strong_hits as f32 / samples as f32;
+            if mean_grad >= 8.0 && continuity >= 0.35 {
+                scores[idx] = mean_grad * (0.4 + 0.6 * continuity);
+            }
+        }
+    }
+
+    pick_best_edge_peak(&scores, y0, local_y, radius).map(|ly| origin.1 + ly)
+}
+
+fn pick_best_edge_peak(scores: &[f32], start: i32, target: i32, radius: i32) -> Option<i32> {
+    if scores.is_empty() {
+        return None;
+    }
+    let avg: f32 = scores.iter().sum::<f32>() / scores.len() as f32;
+    let mut best: Option<(f32, i32)> = None;
+    for (i, &score) in scores.iter().enumerate() {
+        if score <= 0.0 {
+            continue;
+        }
+        // Must be a local maximum (or tie with immediate neighbor) and stand out from noise.
+        let left_ok = i == 0 || score >= scores[i - 1];
+        let right_ok = i + 1 == scores.len() || score >= scores[i + 1];
+        if !left_ok || !right_ok || score < avg * 1.4 {
+            continue;
+        }
+        let coord = start + i as i32;
+        let dist = (coord - target).abs() as f32;
+        let proximity = 1.0 - 0.35 * (dist / (radius as f32 + 1.0));
+        let weighted = score * proximity;
+        if best.is_none_or(|(b, _)| weighted > b) {
+            best = Some((weighted, coord));
+        }
+    }
+    best.map(|(_, coord)| coord)
+}
+
+/// Refines all 4 sides of a rough rectangle against nearby strong visual edges
+/// within `radius` pixels. Returns `None` if fewer than 2 sides found a clean edge.
+pub fn refine_rect_edges_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    origin: (i32, i32),
+    rect: Rect,
+    radius: i32,
+) -> Option<Rect> {
+    let image_bounds = Rect { x: origin.0, y: origin.1, width, height };
+    let rect = rect.intersect(image_bounds)?;
+    let r = radius.min((rect.width.min(rect.height) / 2).max(8) as i32);
+    let y0 = rect.y;
+    let y1 = (rect.bottom() - 1) as i32;
+    let x0 = rect.x;
+    let x1 = (rect.right() - 1) as i32;
+
+    let left = snap_edge_x_bgra(bgra, width, height, stride, origin, x0, y0, y1, r);
+    let right = snap_edge_x_bgra(bgra, width, height, stride, origin, x1, y0, y1, r);
+    let top = snap_edge_y_bgra(bgra, width, height, stride, origin, y0, x0, x1, r);
+    let bottom = snap_edge_y_bgra(bgra, width, height, stride, origin, y1, x0, x1, r);
+
+    let hits = [left.is_some(), right.is_some(), top.is_some(), bottom.is_some()]
+        .into_iter()
+        .filter(|&h| h)
+        .count();
+    if hits < 2 {
+        return None;
+    }
+
+    let nl = left.unwrap_or(x0);
+    let nr = right.unwrap_or(x1);
+    let nt = top.unwrap_or(y0);
+    let nb = bottom.unwrap_or(y1);
+    if nr <= nl + 4 || nb <= nt + 4 {
+        return None;
+    }
+    Rect::from_points((nl, nt), (nr, nb)).intersect(image_bounds)
 }
 
 pub fn points_bounds(points: &[(i32, i32)]) -> Option<Rect> {
@@ -53,10 +272,10 @@ pub fn points_bounds(points: &[(i32, i32)]) -> Option<Rect> {
     Some(Rect { x: min_x, y: min_y, width, height })
 }
 
-const EDGE_THRESHOLD: u8 = 12;
-const MIN_EDGE_LEN: i32 = 28;
+const EDGE_THRESHOLD: u8 = 20;
+const MIN_EDGE_LEN: i32 = 32;
 const MAX_GAP: i32 = 3;
-const CARD_ROI_PAD: i32 = 500;
+const CARD_ROI_PAD: i32 = 140;
 const MAX_CANDIDATES_PER_SIDE: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
@@ -786,5 +1005,32 @@ mod tests {
         assert!((snapped_partial.y - 50).abs() <= 2, "top={} expected ~50", snapped_partial.y);
         assert!((snapped_partial.right() - 323).abs() <= 2, "right={} expected ~323", snapped_partial.right());
         assert!((snapped_partial.bottom() - 380).abs() <= 2, "bottom={} expected ~380", snapped_partial.bottom());
+    }
+
+    #[test]
+    fn magnetic_edge_snap_locks_onto_sharp_panel_borders() {
+        let (w, h) = (400u32, 300u32);
+        let stride = (w as usize) * 4;
+        let mut bgra = vec![240u8; stride * h as usize];
+        // Draw a distinct dark panel at x=100..280, y=60..220
+        paint_card(&mut bgra, stride, 100, 60, 280, 220, [40, 45, 55, 255]);
+
+        // Cursor slightly off each border should snap cleanly onto 100, 280, 60, 220.
+        let sx_l = snap_edge_x_bgra(&bgra, w, h, stride, (0, 0), 109, 70, 210, 20).unwrap();
+        let sx_r = snap_edge_x_bgra(&bgra, w, h, stride, (0, 0), 271, 70, 210, 20).unwrap();
+        let sy_t = snap_edge_y_bgra(&bgra, w, h, stride, (0, 0), 52, 110, 270, 20).unwrap();
+        let sy_b = snap_edge_y_bgra(&bgra, w, h, stride, (0, 0), 228, 110, 270, 20).unwrap();
+        assert!((sx_l - 100).abs() <= 1, "sx_l={sx_l}");
+        assert!((sx_r - 280).abs() <= 1, "sx_r={sx_r}");
+        assert!((sy_t - 60).abs() <= 1, "sy_t={sy_t}");
+        assert!((sy_b - 220).abs() <= 1, "sy_b={sy_b}");
+
+        // Refining a rough rectangle around the panel snaps all 4 sides cleanly.
+        let rough = Rect::from_points((88, 49), (292, 232));
+        let refined = refine_rect_edges_bgra(&bgra, w, h, stride, (0, 0), rough, 24).unwrap();
+        assert!((refined.x - 100).abs() <= 1);
+        assert!((refined.y - 60).abs() <= 1);
+        assert!((refined.right() - 280).abs() <= 1);
+        assert!((refined.bottom() - 220).abs() <= 1);
     }
 }

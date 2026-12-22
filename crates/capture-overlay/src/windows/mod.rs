@@ -179,10 +179,16 @@ fn message_loop(
         let point = (msg.pt.x, msg.pt.y);
         let outcome = match msg.message {
             WM_MOUSEMOVE => {
-                if point == state.cursor {
+                let shift = pressed(VK_SHIFT.0 as i32);
+                if !shift && !state.magnetic_active && point == state.cursor {
                     continue;
                 }
-                state.mouse_move(point);
+                state.mouse_move_magnetic(
+                    point,
+                    shift,
+                    |tx, y0, y1| snap_magnetic_x(views, desktop_windows, tx, y0, y1),
+                    |ty, x0, x1| snap_magnetic_y(views, desktop_windows, ty, x0, x1),
+                );
                 None
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -284,6 +290,70 @@ fn message_loop(
         update_cursor(state, cursor_shape);
         redraw(views, state)?;
     }
+}
+
+fn snap_magnetic_x(
+    views: &[View<'_>],
+    windows: &[capture_platform::WindowInfo],
+    target_x: i32,
+    y_min: i32,
+    y_max: i32,
+) -> Option<i32> {
+    let mid_y = ((i64::from(y_min) + i64::from(y_max)) / 2) as i32;
+    let view = views
+        .iter()
+        .find(|v| v.contains_point((target_x, mid_y)))
+        .or_else(|| views.first())?;
+    let radius = (18.0 * view.scale()).round() as i32;
+    let win_tol = (10.0 * view.scale()).round() as i32;
+    let mut best_win: Option<(i32, i32)> = None;
+    for w in windows {
+        if i64::from(w.rect.y) > i64::from(y_max) || w.rect.bottom() < i64::from(y_min) {
+            continue;
+        }
+        for edge in [w.rect.x, w.rect.right() as i32] {
+            let d = (edge - target_x).abs();
+            if d <= win_tol && best_win.is_none_or(|(bd, _)| d < bd) {
+                best_win = Some((d, edge));
+            }
+        }
+    }
+    if let Some((_, edge)) = best_win {
+        return Some(edge);
+    }
+    view.snap_edge_x(target_x, y_min, y_max, radius)
+}
+
+fn snap_magnetic_y(
+    views: &[View<'_>],
+    windows: &[capture_platform::WindowInfo],
+    target_y: i32,
+    x_min: i32,
+    x_max: i32,
+) -> Option<i32> {
+    let mid_x = ((i64::from(x_min) + i64::from(x_max)) / 2) as i32;
+    let view = views
+        .iter()
+        .find(|v| v.contains_point((mid_x, target_y)))
+        .or_else(|| views.first())?;
+    let radius = (18.0 * view.scale()).round() as i32;
+    let win_tol = (10.0 * view.scale()).round() as i32;
+    let mut best_win: Option<(i32, i32)> = None;
+    for w in windows {
+        if i64::from(w.rect.x) > i64::from(x_max) || w.rect.right() < i64::from(x_min) {
+            continue;
+        }
+        for edge in [w.rect.y, w.rect.bottom() as i32] {
+            let d = (edge - target_y).abs();
+            if d <= win_tol && best_win.is_none_or(|(bd, _)| d < bd) {
+                best_win = Some((d, edge));
+            }
+        }
+    }
+    if let Some((_, edge)) = best_win {
+        return Some(edge);
+    }
+    view.snap_edge_y(target_y, x_min, x_max, radius)
 }
 
 fn resolve_lasso_snap(

@@ -11,7 +11,9 @@ pub use annotate::{
 };
 pub use image::{CapturedImage, ColorSpace, PixelFormat, PngEncodeMode};
 pub use rect::Rect;
-pub use snap::{points_bounds, snap_lasso_bgra};
+pub use snap::{
+    points_bounds, refine_rect_edges_bgra, snap_edge_x_bgra, snap_edge_y_bgra, snap_lasso_bgra,
+};
 pub use stitch::{ScrollStitcher, StitchStep};
 
 pub type Result<T> = std::result::Result<T, Error>;

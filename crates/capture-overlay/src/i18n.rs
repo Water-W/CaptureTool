@@ -138,6 +138,20 @@ impl Lang {
         }
     }
 
+    pub const fn shift_snap_hint(self) -> &'static str {
+        match self {
+            Self::Zh => "按住 Shift 吸附边缘",
+            Self::En => "Hold Shift to snap",
+        }
+    }
+
+    pub const fn shift_snapping(self) -> &'static str {
+        match self {
+            Self::Zh => "边缘吸附中",
+            Self::En => "Edge Snap",
+        }
+    }
+
     pub const fn pin_copy(self) -> &'static str {
         match self { Self::Zh => "复制图片 (Ctrl+C)", Self::En => "Copy Image (Ctrl+C)" }
     }

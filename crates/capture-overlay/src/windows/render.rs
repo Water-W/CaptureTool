@@ -230,8 +230,40 @@ pub(super) struct View<'a> {
 }
 
 impl View<'_> {
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn contains_point(&self, point: Point) -> bool {
         self.bounds.contains(point.0, point.1)
+    }
+
+    pub fn snap_edge_x(&self, target_x: i32, y_min: i32, y_max: i32, radius: i32) -> Option<i32> {
+        capture_core::snap_edge_x_bgra(
+            &self.pixels,
+            self.bounds.width,
+            self.bounds.height,
+            self.stride,
+            (self.bounds.x, self.bounds.y),
+            target_x,
+            y_min,
+            y_max,
+            radius,
+        )
+    }
+
+    pub fn snap_edge_y(&self, target_y: i32, x_min: i32, x_max: i32, radius: i32) -> Option<i32> {
+        capture_core::snap_edge_y_bgra(
+            &self.pixels,
+            self.bounds.width,
+            self.bounds.height,
+            self.stride,
+            (self.bounds.x, self.bounds.y),
+            target_y,
+            x_min,
+            x_max,
+            radius,
+        )
     }
 
     pub fn snap_lasso(&self, points: &[Point]) -> Option<Rect> {
@@ -519,6 +551,25 @@ impl View<'_> {
         let s = self.scale;
         let border = self.local(selection);
         self.outline(border, CYAN);
+
+        // Draw magnetic edge-snap guide lines when Shift edge snapping locks onto an edge.
+        if state.magnetic_active {
+            let guide_color = color(0x00E5FF, 0.72);
+            let guide_w = (1.5 * s).max(1.0);
+            if let Some(gx) = state.magnetic_guides.0 {
+                if gx >= self.bounds.x && i64::from(gx) < self.bounds.right() {
+                    let lx = (i64::from(gx) - i64::from(self.bounds.x)) as f32;
+                    self.fill(edges(lx, 0.0, lx + guide_w, h), guide_color);
+                }
+            }
+            if let Some(gy) = state.magnetic_guides.1 {
+                if gy >= self.bounds.y && i64::from(gy) < self.bounds.bottom() {
+                    let ly = (i64::from(gy) - i64::from(self.bounds.y)) as f32;
+                    self.fill(edges(0.0, ly, w, ly + guide_w), guide_color);
+                }
+            }
+        }
+
         if show_handles {
             let half = (4.0 * s).round();
             for (_, point) in handles(selection) {
@@ -543,6 +594,16 @@ impl View<'_> {
                     index,
                     total,
                 )
+            } else if matches!(
+                state.phase,
+                OverlayPhase::DraggingNew { moved: true, .. } | OverlayPhase::Resizing { .. }
+            ) {
+                let hint = if state.magnetic_active {
+                    self.lang.shift_snapping()
+                } else {
+                    self.lang.shift_snap_hint()
+                };
+                format!("{} \u{00D7} {}  ·  {}", selection.width, selection.height, hint)
             } else {
                 format!("{} \u{00D7} {}", selection.width, selection.height)
             };
