@@ -43,6 +43,11 @@ pub enum Annotation {
         color: Color,
         stroke: u32,
     },
+    Ellipse {
+        rect: Rect,
+        color: Color,
+        stroke: u32,
+    },
     Arrow {
         start: (i32, i32),
         end: (i32, i32),
@@ -53,6 +58,17 @@ pub enum Annotation {
         points: Vec<(i32, i32)>,
         color: Color,
         stroke: u32,
+    },
+    Highlighter {
+        points: Vec<(i32, i32)>,
+        color: Color,
+        stroke: u32,
+    },
+    Step {
+        center: (i32, i32),
+        number: u32,
+        color: Color,
+        radius: u32,
     },
     Mosaic {
         rect: Rect,
@@ -115,6 +131,10 @@ pub fn apply_annotation(
             draw_rect(image, region, *rect, *color, (*stroke).max(1));
             Ok(true)
         }
+        Annotation::Ellipse { rect, color, stroke } => {
+            draw_ellipse(image, region, *rect, *color, (*stroke).max(1));
+            Ok(true)
+        }
         Annotation::Arrow { start, end, color, stroke } => {
             draw_arrow(image, region, *start, *end, *color, (*stroke).max(1));
             Ok(true)
@@ -123,11 +143,15 @@ pub fn apply_annotation(
             draw_brush(image, region, points, *color, (*stroke).max(1));
             Ok(true)
         }
+        Annotation::Highlighter { points, color, stroke } => {
+            draw_highlighter(image, region, points, *color, (*stroke).max(4));
+            Ok(true)
+        }
         Annotation::Mosaic { rect, block_size } => {
             draw_mosaic(image, region, *rect, (*block_size).max(2));
             Ok(true)
         }
-        Annotation::Text { .. } => Ok(false),
+        Annotation::Text { .. } | Annotation::Step { .. } => Ok(false),
     }
 }
 
@@ -192,6 +216,46 @@ fn draw_rect(image: &mut CapturedImage, region: Rect, rect: Rect, color: Color, 
     fill_rect_local(image, left, bottom - s, right, bottom, color);
     fill_rect_local(image, left, top + s, left + s, bottom - s, color);
     fill_rect_local(image, right - s, top + s, right, bottom - s, color);
+}
+
+fn draw_ellipse(image: &mut CapturedImage, region: Rect, rect: Rect, color: Color, stroke: u32) {
+    if rect.is_empty() {
+        return;
+    }
+    let rx = rect.width as f32 * 0.5;
+    let ry = rect.height as f32 * 0.5;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let cx = (i64::from(rect.x) - i64::from(region.x)) as f32 + rx;
+    let cy = (i64::from(rect.y) - i64::from(region.y)) as f32 + ry;
+    let half_s = stroke as f32 * 0.5;
+
+    let min_x = ((cx - rx - half_s - 1.5).floor() as i32).max(0);
+    let min_y = ((cy - ry - half_s - 1.5).floor() as i32).max(0);
+    let max_x = ((cx + rx + half_s + 1.5).ceil() as i32).min(image.width as i32 - 1);
+    let max_y = ((cy + ry + half_s + 1.5).ceil() as i32).min(image.height as i32 - 1);
+
+    for y in min_y..=max_y {
+        let dy = (y as f32 + 0.5) - cy;
+        for x in min_x..=max_x {
+            let dx = (x as f32 + 0.5) - cx;
+            // First-order approximate signed distance to ellipse boundary.
+            let nx = dx / rx;
+            let ny = dy / ry;
+            let norm = (nx * nx + ny * ny).sqrt();
+            let grad = ((nx / rx).powi(2) + (ny / ry).powi(2)).sqrt();
+            let dist = if grad > 1e-6 {
+                (norm - 1.0).abs() / grad
+            } else {
+                rx.min(ry)
+            };
+            let coverage = (half_s + 0.5 - dist).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                blend_pixel(image, x, y, color, coverage);
+            }
+        }
+    }
 }
 
 fn draw_capsule(
@@ -332,6 +396,71 @@ fn draw_brush(
         let a = to_local(pair[0], region);
         let b = to_local(pair[1], region);
         draw_capsule(image, a, b, radius, color);
+    }
+}
+
+/// Renders a uniform semi-transparent highlighter stroke without dark joint blobs
+/// by taking the max capsule coverage across all segments before blending once.
+fn draw_highlighter(
+    image: &mut CapturedImage,
+    region: Rect,
+    points: &[(i32, i32)],
+    color: Color,
+    stroke: u32,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let local_pts: Vec<(f32, f32)> = points.iter().map(|&p| to_local(p, region)).collect();
+    let radius = stroke as f32 * 0.5;
+    let (mut min_xf, mut max_xf) = (local_pts[0].0, local_pts[0].0);
+    let (mut min_yf, mut max_yf) = (local_pts[0].1, local_pts[0].1);
+    for &(x, y) in &local_pts[1..] {
+        min_xf = min_xf.min(x);
+        max_xf = max_xf.max(x);
+        min_yf = min_yf.min(y);
+        max_yf = max_yf.max(y);
+    }
+    let min_x = ((min_xf - radius - 1.0).floor() as i32).max(0);
+    let min_y = ((min_yf - radius - 1.0).floor() as i32).max(0);
+    let max_x = ((max_xf + radius + 1.0).ceil() as i32).min(image.width as i32 - 1);
+    let max_y = ((max_yf + radius + 1.0).ceil() as i32).min(image.height as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let translucent = Color::rgba(color.r, color.g, color.b, 96);
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let mut min_dist = f32::MAX;
+            if local_pts.len() == 1 {
+                let (ax, ay) = local_pts[0];
+                min_dist = (px - ax).hypot(py - ay);
+            } else {
+                for pair in local_pts.windows(2) {
+                    let (ax, ay) = pair[0];
+                    let (bx, by) = pair[1];
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    let len_sq = dx * dx + dy * dy;
+                    let t = if len_sq > 1e-6 {
+                        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let d = (px - (ax + t * dx)).hypot(py - (ay + t * dy));
+                    if d < min_dist {
+                        min_dist = d;
+                    }
+                }
+            }
+            let coverage = (radius + 0.5 - min_dist).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                blend_pixel(image, x, y, translucent, coverage);
+            }
+        }
     }
 }
 
@@ -477,5 +606,31 @@ mod tests {
             font_size: 16,
         };
         assert_eq!(apply_annotation(&mut img, region, &text).unwrap(), false);
+    }
+
+    #[test]
+    fn ellipse_and_highlighter_blend_cleanly_without_joint_artifacts() {
+        let region = Rect { x: 0, y: 0, width: 40, height: 40 };
+        let mut img = blank_image(40, 40);
+        // Fill white background to verify semi-transparent highlighter keeps background legible.
+        img.pixels.fill(255);
+        let hi = Annotation::Highlighter {
+            points: vec![(5, 20), (20, 20), (35, 20)],
+            color: Color::YELLOW,
+            stroke: 12,
+        };
+        apply_annotation(&mut img, region, &hi).unwrap();
+        // Joint at (20, 20) and non-joint at (12, 20) must have identical blended color!
+        assert_eq!(pixel(&img, 12, 20), pixel(&img, 20, 20));
+        assert!(pixel(&img, 20, 20)[2] < 200); // tinted yellow, not pure white
+
+        let ellipse = Annotation::Ellipse {
+            rect: Rect { x: 4, y: 4, width: 32, height: 32 },
+            color: Color::RED,
+            stroke: 2,
+        };
+        assert_eq!(apply_annotation(&mut img, region, &ellipse).unwrap(), true);
+        // Top of ellipse ring at (20, 4)
+        assert_eq!(pixel(&img, 20, 4)[0], 255);
     }
 }

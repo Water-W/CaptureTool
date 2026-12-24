@@ -18,8 +18,22 @@ use capture_core::CapturedImage;
 use crate::{Error, Result};
 
 const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
+
+pub(crate) fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    let mut utf16_bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.encode_utf16().chain(Some(0)) {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let payload = ClipboardMemory::new(&utf16_bytes)?;
+    let owner = ClipboardOwner::new()?;
+    let _clipboard = OpenClipboardGuard::open(owner.0)?;
+    unsafe { EmptyClipboard()? };
+    payload.publish(CF_UNICODETEXT)?;
+    Ok(())
+}
 
 pub(crate) fn copy_image_to_clipboard(image: &CapturedImage, png_bytes: &[u8]) -> Result<()> {
     if png_bytes.is_empty() {

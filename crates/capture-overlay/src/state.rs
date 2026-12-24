@@ -8,8 +8,11 @@ pub(super) type Point = (i32, i32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AnnotationTool {
     Rect,
+    Ellipse,
     Arrow,
     Brush,
+    Highlighter,
+    Step,
     Mosaic,
     Text,
 }
@@ -43,6 +46,22 @@ impl StrokeSize {
             Self::Small => 18,
             Self::Medium => 26,
             Self::Large => 36,
+        }
+    }
+
+    pub const fn highlighter_px(self) -> u32 {
+        match self {
+            Self::Small => 14,
+            Self::Medium => 22,
+            Self::Large => 32,
+        }
+    }
+
+    pub const fn step_radius_px(self) -> u32 {
+        match self {
+            Self::Small => 12,
+            Self::Medium => 16,
+            Self::Large => 22,
         }
     }
 
@@ -94,8 +113,10 @@ pub(super) enum ToolbarButton {
     Tool(AnnotationTool),
     Undo,
     Redo,
+    Ocr,
     Pin,
     Record,
+    Tutorial,
     Long,
     Copy,
     Save,
@@ -116,7 +137,9 @@ pub(super) enum Key {
     Copy,
     Save,
     Pin,
+    Ocr,
     Record,
+    Tutorial,
     Long,
     Undo,
     Redo,
@@ -130,22 +153,28 @@ pub(super) struct Toolbar {
 }
 
 impl Toolbar {
-    const BUTTONS: [(ToolbarButton, u32); 13] = [
-        (ToolbarButton::Tool(AnnotationTool::Rect), 44),
-        (ToolbarButton::Tool(AnnotationTool::Arrow), 48),
-        (ToolbarButton::Tool(AnnotationTool::Brush), 48),
-        (ToolbarButton::Tool(AnnotationTool::Mosaic), 54),
+    const BUTTONS: [(ToolbarButton, u32); 18] = [
+        (ToolbarButton::Tool(AnnotationTool::Rect), 42),
+        (ToolbarButton::Tool(AnnotationTool::Ellipse), 42),
+        (ToolbarButton::Tool(AnnotationTool::Arrow), 42),
+        (ToolbarButton::Tool(AnnotationTool::Brush), 42),
+        (ToolbarButton::Tool(AnnotationTool::Highlighter), 42),
+        (ToolbarButton::Tool(AnnotationTool::Step), 42),
+        (ToolbarButton::Tool(AnnotationTool::Mosaic), 44),
         (ToolbarButton::Tool(AnnotationTool::Text), 42),
-        (ToolbarButton::Undo, 44),
-        (ToolbarButton::Redo, 44),
-        (ToolbarButton::Pin, 46),
-        (ToolbarButton::Record, 46),
-        (ToolbarButton::Long, 54),
-        (ToolbarButton::Copy, 50),
-        (ToolbarButton::Save, 50),
-        (ToolbarButton::Cancel, 52),
+        (ToolbarButton::Undo, 42),
+        (ToolbarButton::Redo, 42),
+        (ToolbarButton::Ocr, 44),
+        (ToolbarButton::Pin, 44),
+        (ToolbarButton::Record, 44),
+        (ToolbarButton::Tutorial, 44),
+        (ToolbarButton::Long, 50),
+        (ToolbarButton::Copy, 46),
+        (ToolbarButton::Save, 46),
+        (ToolbarButton::Cancel, 48),
     ];
-    const TOTAL_WEIGHT: u32 = 44 + 48 + 48 + 54 + 42 + 44 + 44 + 46 + 46 + 54 + 50 + 50 + 52;
+    const TOTAL_WEIGHT: u32 =
+        42 + 42 + 42 + 42 + 42 + 42 + 44 + 42 + 42 + 42 + 44 + 44 + 44 + 44 + 50 + 46 + 46 + 48;
     const HEIGHT: u32 = 40;
 
     pub fn new(selection: Rect, bounds: Rect, scale: f32) -> Self {
@@ -174,7 +203,7 @@ impl Toolbar {
         }
     }
 
-    pub fn buttons(&self) -> [(ToolbarButton, Rect); 13] {
+    pub fn buttons(&self) -> [(ToolbarButton, Rect); 18] {
         let mut cursor = 0u32;
         std::array::from_fn(|index| {
             let (button, weight) = Self::BUTTONS[index];
@@ -311,6 +340,7 @@ pub(super) struct State<'a> {
     pub annotations: Vec<Annotation>,
     pub magnetic_active: bool,
     pub magnetic_guides: (Option<i32>, Option<i32>),
+    pub copied_hex: Option<String>,
     redo_stack: Vec<Annotation>,
     snap_candidates: Vec<Rect>,
     snap_index: usize,
@@ -332,6 +362,7 @@ impl<'a> State<'a> {
             annotations: Vec::new(),
             magnetic_active: false,
             magnetic_guides: (None, None),
+            copied_hex: None,
             redo_stack: Vec::new(),
             snap_candidates: Vec::new(),
             snap_index: 0,
@@ -475,6 +506,14 @@ impl<'a> State<'a> {
                     stroke: self.size.stroke_px(),
                 })
             }
+            AnnotationTool::Ellipse => {
+                let rect = Rect::from_points(anchor, current);
+                (!rect.is_empty()).then_some(Annotation::Ellipse {
+                    rect,
+                    color: self.current_color(),
+                    stroke: self.size.stroke_px(),
+                })
+            }
             AnnotationTool::Arrow => {
                 (anchor != current).then_some(Annotation::Arrow {
                     start: anchor,
@@ -488,6 +527,11 @@ impl<'a> State<'a> {
                 color: self.current_color(),
                 stroke: self.size.stroke_px(),
             }),
+            AnnotationTool::Highlighter => (!points.is_empty()).then_some(Annotation::Highlighter {
+                points: points.to_vec(),
+                color: self.current_color(),
+                stroke: self.size.highlighter_px(),
+            }),
             AnnotationTool::Mosaic => {
                 let rect = Rect::from_points(anchor, current);
                 (!rect.is_empty()).then_some(Annotation::Mosaic {
@@ -495,7 +539,7 @@ impl<'a> State<'a> {
                     block_size: self.size.mosaic_block_px(),
                 })
             }
-            AnnotationTool::Text => None,
+            AnnotationTool::Text | AnnotationTool::Step => None,
         }
     }
 
@@ -620,8 +664,10 @@ impl<'a> State<'a> {
                     self.redo();
                     None
                 }
+                ToolbarButton::Ocr => Some(self.confirm(rect, OverlayAction::OcrText)),
                 ToolbarButton::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
                 ToolbarButton::Record => Some(self.confirm(rect, OverlayAction::RecordScreen)),
+                ToolbarButton::Tutorial => Some(self.confirm(rect, OverlayAction::RecordTutorial)),
                 ToolbarButton::Long => Some(self.confirm(rect, OverlayAction::LongScreenshot)),
                 ToolbarButton::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
                 ToolbarButton::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
@@ -651,8 +697,25 @@ impl<'a> State<'a> {
                                 origin: point,
                                 text: String::new(),
                             };
+                        } else if tool == AnnotationTool::Step {
+                            let next_num = self
+                                .annotations
+                                .iter()
+                                .filter(|a| matches!(a, Annotation::Step { .. }))
+                                .count() as u32
+                                + 1;
+                            self.annotations.push(Annotation::Step {
+                                center: point,
+                                number: next_num,
+                                color: self.current_color(),
+                                radius: self.size.step_radius_px(),
+                            });
+                            self.redo_stack.clear();
                         } else {
-                            let points = if tool == AnnotationTool::Brush {
+                            let points = if matches!(
+                                tool,
+                                AnnotationTool::Brush | AnnotationTool::Highlighter
+                            ) {
                                 vec![point]
                             } else {
                                 Vec::new()
@@ -790,7 +853,9 @@ impl<'a> State<'a> {
             OverlayPhase::Drawing { selection, tool, current, points, .. } => {
                 let clamped = clamp_point(point, *selection);
                 *current = clamped;
-                if *tool == AnnotationTool::Brush && points.last() != Some(&clamped) {
+                if matches!(*tool, AnnotationTool::Brush | AnnotationTool::Highlighter)
+                    && points.last() != Some(&clamped)
+                {
                     points.push(clamped);
                 }
             }
@@ -982,7 +1047,9 @@ impl<'a> State<'a> {
             Key::Enter | Key::Copy => Some(self.confirm(rect, OverlayAction::CopyToClipboard)),
             Key::Save => Some(self.confirm(rect, OverlayAction::SaveAndCopy)),
             Key::Pin => Some(self.confirm(rect, OverlayAction::PinToScreen)),
+            Key::Ocr => Some(self.confirm(rect, OverlayAction::OcrText)),
             Key::Record => Some(self.confirm(rect, OverlayAction::RecordScreen)),
+            Key::Tutorial => Some(self.confirm(rect, OverlayAction::RecordTutorial)),
             Key::Long => Some(self.confirm(rect, OverlayAction::LongScreenshot)),
             Key::Undo => {
                 self.undo();
@@ -1098,8 +1165,8 @@ mod tests {
         assert_eq!(state.selection(), Some(rect(-50, -30, -46, -26)));
         state.left_up((560, 80));
         assert_eq!(state.selection(), Some(rect(-50, -30, 500, 80)));
-        state.left_down((-200, 90), false);
-        state.left_up((-160, 90));
+        state.left_down((-400, 200), false);
+        state.left_up((-360, 200));
         assert_eq!(state.phase, OverlayPhase::Hovering);
     }
 
@@ -1136,7 +1203,9 @@ mod tests {
         assert_eq!(state.key(Key::Copy, false), Some(confirm(expected, OverlayAction::CopyToClipboard)));
         assert_eq!(state.key(Key::Save, false), Some(confirm(expected, OverlayAction::SaveAndCopy)));
         assert_eq!(state.key(Key::Pin, false), Some(confirm(expected, OverlayAction::PinToScreen)));
+        assert_eq!(state.key(Key::Ocr, false), Some(confirm(expected, OverlayAction::OcrText)));
         assert_eq!(state.key(Key::Record, false), Some(confirm(expected, OverlayAction::RecordScreen)));
+        assert_eq!(state.key(Key::Tutorial, false), Some(confirm(expected, OverlayAction::RecordTutorial)));
         assert_eq!(state.key(Key::Long, false), Some(confirm(expected, OverlayAction::LongScreenshot)));
     }
 
@@ -1164,8 +1233,10 @@ mod tests {
         assert_eq!(toolbar.rect.right(), BOUNDS.right());
         for (button, area) in toolbar.buttons() {
             let expected = match button {
+                ToolbarButton::Ocr => Some(confirm(selection, OverlayAction::OcrText)),
                 ToolbarButton::Pin => Some(confirm(selection, OverlayAction::PinToScreen)),
                 ToolbarButton::Record => Some(confirm(selection, OverlayAction::RecordScreen)),
+                ToolbarButton::Tutorial => Some(confirm(selection, OverlayAction::RecordTutorial)),
                 ToolbarButton::Long => Some(confirm(selection, OverlayAction::LongScreenshot)),
                 ToolbarButton::Copy => Some(confirm(selection, OverlayAction::CopyToClipboard)),
                 ToolbarButton::Save => Some(confirm(selection, OverlayAction::SaveAndCopy)),

@@ -2,6 +2,7 @@ mod pin;
 mod record;
 mod render;
 mod scroll;
+mod tutorial;
 mod uia;
 
 use std::cell::Cell;
@@ -55,6 +56,13 @@ pub(super) fn run_screen_recorder(
 
 pub(super) fn run_long_screenshot(region: Rect) -> Result<crate::LongOutcome, OverlayError> {
     scroll::run(region)
+}
+
+pub(super) fn run_tutorial_recorder(
+    region: Rect,
+    output_dir: PathBuf,
+) -> Result<crate::TutorialOutcome, OverlayError> {
+    tutorial::run(region, output_dir)
 }
 
 pub(super) fn run(request: &OverlayRequest<'_>) -> Result<OverlayOutcome, OverlayError> {
@@ -235,6 +243,15 @@ fn message_loop(
             WM_KEYDOWN => {
                 let editing = state.is_editing_text();
                 let vk = msg.wParam.0 as i32;
+                // Pressing bare `C` (without Ctrl) copies the pixel #RRGGBB under the cursor.
+                if !editing && vk == 0x43 && !pressed(VK_CONTROL.0 as i32) {
+                    if let Some(hex) = views.iter().find_map(|v| v.pixel_hex(state.cursor)) {
+                        let _ = capture_platform::copy_text_to_clipboard(&hex);
+                        state.copied_hex = Some(hex);
+                        redraw(views, state)?;
+                    }
+                    continue;
+                }
                 if let Some(key) = key_for(vk, editing) {
                     if matches!(key, Key::Escape) {
                         // Holding Escape is one press for multi-step cancellation.
@@ -370,37 +387,35 @@ fn resolve_lasso_snap(
         aabb.x + (aabb.width / 2) as i32,
         aabb.y + (aabb.height / 2) as i32,
     );
-    let pixel_snap = views
+    let pixel_snaps = views
         .iter()
         .find(|v| v.contains_point(center))
-        .and_then(|v| v.snap_lasso(points));
+        .map(|v| v.snap_lasso_candidates(points))
+        .unwrap_or_default();
 
-    // Prefer the tighter match between visual card/edge snap and UIA semantic match
-    // so broad Chromium/game containers do not shadow exact visual card bounds.
-    match (uia_rects.first().copied(), pixel_snap) {
+    // Merge multi-cue computer-vision candidates with UIA semantic candidates,
+    // preferring the tighter match at the top so outer containers don't shadow exact bounds.
+    match (uia_rects.first().copied(), pixel_snaps.first().copied()) {
         (Some(first_uia), Some(px)) => {
             let uia_area = u64::from(first_uia.width) * u64::from(first_uia.height);
             let px_area = u64::from(px.width) * u64::from(px.height);
-            if px_area > 0 && uia_area > px_area.saturating_mul(14) / 10 {
+            if px_area > 0 && uia_area > px_area.saturating_mul(13) / 10 {
                 candidates.push(px);
-                if px != first_uia {
-                    candidates.push(first_uia);
-                }
+                candidates.push(first_uia);
             } else {
                 candidates.push(first_uia);
-                if px != first_uia {
-                    candidates.push(px);
-                }
+                candidates.push(px);
             }
         }
         (Some(first_uia), None) => candidates.push(first_uia),
         (None, Some(px)) => candidates.push(px),
         (None, None) => {}
     }
+    for rect in pixel_snaps.into_iter().skip(1) {
+        candidates.push(rect);
+    }
     for rect in uia_rects.into_iter().skip(1) {
-        if !candidates.contains(&rect) {
-            candidates.push(rect);
-        }
+        candidates.push(rect);
     }
     let mut deduped: Vec<Rect> = Vec::with_capacity(candidates.len());
     for rect in candidates {
@@ -472,14 +487,19 @@ fn key_for(vk: i32, editing_text: bool) -> Option<Key> {
         0x43 if ctrl => Key::Copy,
         0x53 if ctrl => Key::Save,
         0x50 => Key::Pin,
+        0x4F => Key::Ocr,
         0x56 => Key::Record,
+        0x47 => Key::Tutorial,
         0x4C => Key::Long,
         0x5A if ctrl && shift => Key::Redo,
         0x5A if ctrl => Key::Undo,
         0x59 if ctrl => Key::Redo,
         0x31 | 0x52 if !ctrl => Key::Tool(AnnotationTool::Rect),
+        0x45 if !ctrl => Key::Tool(AnnotationTool::Ellipse),
         0x32 | 0x41 if !ctrl => Key::Tool(AnnotationTool::Arrow),
         0x33 | 0x42 if !ctrl => Key::Tool(AnnotationTool::Brush),
+        0x48 if !ctrl => Key::Tool(AnnotationTool::Highlighter),
+        0x36 | 0x4E if !ctrl => Key::Tool(AnnotationTool::Step),
         0x34 | 0x4D if !ctrl => Key::Tool(AnnotationTool::Mosaic),
         0x35 | 0x54 if !ctrl => Key::Tool(AnnotationTool::Text),
         _ => return None,

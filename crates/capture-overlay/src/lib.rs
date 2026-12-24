@@ -16,8 +16,26 @@ pub enum OverlayAction {
     CopyToClipboard,
     SaveAndCopy,
     PinToScreen,
+    OcrText,
     RecordScreen,
+    RecordTutorial,
     LongScreenshot,
+}
+
+#[derive(Clone, Debug)]
+pub enum TutorialOutcome {
+    SavedVideo {
+        path: PathBuf,
+        steps: u32,
+        duration_ms: u64,
+    },
+    SavedComic {
+        png_path: PathBuf,
+        html_path: PathBuf,
+        image: CapturedImage,
+        steps: u32,
+    },
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +214,25 @@ pub fn run_long_screenshot(region: Rect) -> Result<LongOutcome, OverlayError> {
     #[cfg(not(windows))]
     {
         let _ = region;
+        Err(OverlayError::UnsupportedPlatform)
+    }
+}
+
+/// Interactive dual-mode Step Tutorial Recorder:
+/// - **Video Mode**: records H.264 MP4 with tracked cursor spotlight halo + numbered click badges & ripples.
+/// - **Comic Mode**: captures a numbered, UIA-labeled screenshot on every click/right-click/double-click
+///   and composes a vertical step-by-step comic-strip PNG + HTML guide.
+pub fn run_tutorial_recorder(
+    region: Rect,
+    output_dir: PathBuf,
+) -> Result<TutorialOutcome, OverlayError> {
+    #[cfg(windows)]
+    {
+        self::windows::run_tutorial_recorder(region, output_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (region, output_dir);
         Err(OverlayError::UnsupportedPlatform)
     }
 }

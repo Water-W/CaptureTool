@@ -220,6 +220,16 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
     backend::copy_file_to_clipboard(path)
 }
 
+/// Copies a UTF-8 string onto the system clipboard (`CF_UNICODETEXT` on Windows).
+pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    backend::copy_text_to_clipboard(text)
+}
+
+/// Runs native offline OCR on an image (`Windows.Media.Ocr` on Windows).
+pub fn recognize_text(image: &CapturedImage) -> Result<String> {
+    backend::recognize_text(image)
+}
+
 /// Crops a physical desktop rectangle. Areas between monitors are transparent.
 pub fn crop_virtual_region(captures: &[MonitorCapture], region: Rect) -> Result<CapturedImage> {
     if region.is_empty() {

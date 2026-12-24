@@ -5,9 +5,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use capture_core::PngEncodeMode;
-use capture_overlay::{LongOutcome, OverlayAction, OverlayOutcome, OverlayRequest, RecordOutcome};
+use capture_overlay::i18n::Lang;
+use capture_overlay::{
+    LongOutcome, OverlayAction, OverlayOutcome, OverlayRequest, RecordOutcome, TutorialOutcome,
+};
 use capture_platform::{crop_virtual_region, ScreenCapturer};
+use windows::core::PCWSTR;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+};
 
 pub(super) fn run(capturer: &mut ScreenCapturer, blocking_pin: bool) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
@@ -48,6 +55,55 @@ pub(super) fn run(capturer: &mut ScreenCapturer, blocking_pin: bool) -> Result<(
             run_rec();
         } else {
             std::thread::spawn(run_rec);
+        }
+        return Ok(());
+    }
+
+    if action == OverlayAction::RecordTutorial {
+        drop(captures);
+        let folder = screenshots_folder()?;
+        let run_tut = move || match capture_overlay::run_tutorial_recorder(region, folder) {
+            Ok(TutorialOutcome::SavedVideo { path, steps, duration_ms }) => {
+                if let Err(err) = capture_platform::copy_file_to_clipboard(&path) {
+                    eprintln!("capturetool tutorial video clipboard: {err}");
+                }
+                println!(
+                    "Saved tutorial video {} ({} steps, {:.1}s) and copied file to clipboard",
+                    path.display(),
+                    steps,
+                    duration_ms as f64 / 1000.0,
+                );
+            }
+            Ok(TutorialOutcome::SavedComic { png_path, html_path, image, steps }) => {
+                let png_res = fs::read(&png_path).or_else(|_| {
+                    image.encode_png(PngEncodeMode::Fast).map_err(std::io::Error::other)
+                });
+                match png_res {
+                    Ok(png) => {
+                        if let Err(err) = capture_platform::copy_image_to_clipboard(&image, &png) {
+                            eprintln!("capturetool tutorial comic clipboard: {err}");
+                        }
+                    }
+                    Err(err) => eprintln!("capturetool tutorial comic png: {err}"),
+                }
+                println!(
+                    "Saved tutorial comic {} & {} ({} steps) and copied image to clipboard",
+                    png_path.display(),
+                    html_path.display(),
+                    steps,
+                );
+            }
+            Ok(TutorialOutcome::Cancelled) => {
+                println!("Tutorial recording cancelled.");
+            }
+            Err(error) => {
+                eprintln!("capturetool tutorial: {error}");
+            }
+        };
+        if blocking_pin {
+            run_tut();
+        } else {
+            std::thread::spawn(run_tut);
         }
         return Ok(());
     }
@@ -98,6 +154,54 @@ pub(super) fn run(capturer: &mut ScreenCapturer, blocking_pin: bool) -> Result<(
 
     let start = Instant::now();
     let mut rgba = image.to_rgba8_sdr()?;
+
+    if action == OverlayAction::OcrText {
+        let lang = Lang::detect();
+        match capture_platform::recognize_text(&rgba) {
+            Ok(text) if !text.trim().is_empty() => {
+                capture_platform::copy_text_to_clipboard(&text)?;
+                println!("OCR copied {} chars to clipboard:\n{text}", text.chars().count());
+                let preview = truncate_chars(&text, 1400);
+                let title = match lang {
+                    Lang::Zh => "CaptureTool OCR 识字（已复制到剪贴板）",
+                    Lang::En => "CaptureTool OCR (Copied to Clipboard)",
+                }
+                .to_string();
+                if blocking_pin {
+                    show_ocr_dialog(&title, &preview, false);
+                } else {
+                    std::thread::spawn(move || show_ocr_dialog(&title, &preview, false));
+                }
+            }
+            Ok(_) => {
+                let (title, body) = match lang {
+                    Lang::Zh => ("CaptureTool OCR 识字", "选区内未识别到文字。"),
+                    Lang::En => ("CaptureTool OCR", "No text was detected in the selected region."),
+                };
+                if blocking_pin {
+                    show_ocr_dialog(title, body, true);
+                } else {
+                    let title = title.to_string();
+                    let body = body.to_string();
+                    std::thread::spawn(move || show_ocr_dialog(&title, &body, true));
+                }
+            }
+            Err(err) => {
+                let (title, body) = match lang {
+                    Lang::Zh => ("CaptureTool OCR 失败", format!("OCR 识别出错：{err}")),
+                    Lang::En => ("CaptureTool OCR Failed", format!("OCR failed: {err}")),
+                };
+                if blocking_pin {
+                    show_ocr_dialog(title, &body, true);
+                } else {
+                    let title = title.to_string();
+                    std::thread::spawn(move || show_ocr_dialog(&title, &body, true));
+                }
+            }
+        }
+        return Ok(());
+    }
+
     capture_overlay::bake_annotations(&mut rgba, region, &annotations)?;
 
     if action == OverlayAction::PinToScreen {
@@ -186,4 +290,34 @@ fn save_prefixed(prefix: &str, png: &[u8]) -> Result<PathBuf, Box<dyn Error>> {
         return Err(error.into());
     }
     Ok(path)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("\n...\n(全文已复制到剪贴板 / Full text copied to clipboard)");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn show_ocr_dialog(title: &str, body: &str, warning: bool) {
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    let flags = if warning {
+        MB_OK | MB_ICONWARNING
+    } else {
+        MB_OK | MB_ICONINFORMATION
+    };
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            flags,
+        );
+    }
 }

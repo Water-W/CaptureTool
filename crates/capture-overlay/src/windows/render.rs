@@ -9,7 +9,7 @@ use ::windows::Win32::Graphics::Direct3D11::*;
 use ::windows::Win32::Graphics::DirectWrite::*;
 use ::windows::Win32::Graphics::Dxgi::Common::*;
 use ::windows::Win32::Graphics::Dxgi::*;
-use capture_core::{arrow_geometry, snap_lasso_bgra, Annotation, CapturedImage, Color, PixelFormat, Rect};
+use capture_core::{arrow_geometry, Annotation, CapturedImage, Color, PixelFormat, Rect};
 use capture_platform::MonitorCapture;
 
 use crate::i18n::Lang;
@@ -190,6 +190,28 @@ unsafe fn text_format(
     Ok(format)
 }
 
+unsafe fn bold_text_format(
+    factory: &IDWriteFactory,
+    size: f32,
+    lang: Lang,
+) -> ::windows::core::Result<IDWriteTextFormat> {
+    let font: Vec<u16> = lang.ui_font().encode_utf16().chain(Some(0)).collect();
+    let locale: Vec<u16> = lang.locale().encode_utf16().chain(Some(0)).collect();
+    let format = factory.CreateTextFormat(
+        PCWSTR(font.as_ptr()),
+        None,
+        DWRITE_FONT_WEIGHT_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        PCWSTR(locale.as_ptr()),
+    )?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    Ok(format)
+}
+
 unsafe fn annotation_text_format(
     factory: &IDWriteFactory,
     size: f32,
@@ -266,8 +288,8 @@ impl View<'_> {
         )
     }
 
-    pub fn snap_lasso(&self, points: &[Point]) -> Option<Rect> {
-        snap_lasso_bgra(
+    pub fn snap_lasso_candidates(&self, points: &[Point]) -> Vec<Rect> {
+        capture_core::snap_lasso_candidates_bgra(
             &self.pixels,
             self.bounds.width,
             self.bounds.height,
@@ -275,6 +297,19 @@ impl View<'_> {
             (self.bounds.x, self.bounds.y),
             points,
         )
+    }
+
+    pub fn pixel_hex(&self, point: Point) -> Option<String> {
+        if !self.contains_point(point) {
+            return None;
+        }
+        let (cx, cy) = self.local_point(point);
+        let offset = (cy as usize) * self.stride + (cx as usize) * 4;
+        if offset + 4 > self.pixels.len() {
+            return None;
+        }
+        let bgra = &self.pixels[offset..offset + 4];
+        Some(format!("#{:02X}{:02X}{:02X}", bgra[2], bgra[1], bgra[0]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -338,7 +373,7 @@ impl View<'_> {
                         | OverlayPhase::Resizing { .. }
                 )
             {
-                self.draw_loupe(views, state.cursor);
+                self.draw_loupe(views, state.cursor, state.copied_hex.as_deref());
             }
             self.context.EndDraw(None, None)?;
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -366,6 +401,23 @@ impl View<'_> {
                     self.fill(edges(r.left, r.bottom - s, r.right, r.bottom), c);
                     self.fill(edges(r.left, r.top + s, r.left + s, r.bottom - s), c);
                     self.fill(edges(r.right - s, r.top + s, r.right, r.bottom - s), c);
+                }
+            }
+            Annotation::Ellipse { rect, color, stroke } => {
+                if rect.is_empty() {
+                    return;
+                }
+                let r = self.local(*rect);
+                let s = (*stroke).max(1) as f32;
+                let c = to_d2d_color(*color);
+                let ellipse = D2D1_ELLIPSE {
+                    point: pt((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5),
+                    radiusX: (r.right - r.left) * 0.5,
+                    radiusY: (r.bottom - r.top) * 0.5,
+                };
+                unsafe {
+                    self.brush.SetColor(&c);
+                    self.target().DrawEllipse(&ellipse, &self.brush, s, &self.round_stroke);
                 }
             }
             Annotation::Arrow { start, end, color, stroke } => {
@@ -426,6 +478,63 @@ impl View<'_> {
                                 &self.round_stroke,
                             );
                         }
+                    }
+                }
+            }
+            Annotation::Highlighter { points, color: hi_color, stroke } => {
+                if points.is_empty() {
+                    return;
+                }
+                let s = (*stroke).max(4) as f32;
+                let mut c = to_d2d_color(*hi_color);
+                c.a = 96.0 / 255.0;
+                unsafe {
+                    self.brush.SetColor(&c);
+                    if points.len() == 1 {
+                        let (x, y) = self.local_point(points[0]);
+                        let ellipse = D2D1_ELLIPSE {
+                            point: pt(x, y),
+                            radiusX: s * 0.5,
+                            radiusY: s * 0.5,
+                        };
+                        self.target().FillEllipse(&ellipse, &self.brush);
+                    } else if let Ok(path) = self.d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = path.Open() {
+                            let first = self.local_point(points[0]);
+                            sink.BeginFigure(pt(first.0, first.1), D2D1_FIGURE_BEGIN_HOLLOW);
+                            for &p in &points[1..] {
+                                let lp = self.local_point(p);
+                                sink.AddLine(pt(lp.0, lp.1));
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            if sink.Close().is_ok() {
+                                self.target().DrawGeometry(&path, &self.brush, s, &self.round_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+            Annotation::Step { center, number, color: step_color, radius } => {
+                let (cx, cy) = self.local_point(*center);
+                let r = (*radius).max(10) as f32;
+                let ellipse = D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: r,
+                    radiusY: r,
+                };
+                unsafe {
+                    self.brush.SetColor(&to_d2d_color(*step_color));
+                    self.target().FillEllipse(&ellipse, &self.brush);
+                    self.brush.SetColor(&WHITE);
+                    self.target().DrawEllipse(&ellipse, &self.brush, 2.0, None);
+                    if let Ok(fmt) = bold_text_format(&self.write, (r * 1.15).max(12.0), self.lang) {
+                        let num_str = number.to_string();
+                        self.text(
+                            &num_str,
+                            edges(cx - r * 1.4, cy - r, cx + r * 1.4, cy + r),
+                            &fmt,
+                            WHITE,
+                        );
                     }
                 }
             }
@@ -656,14 +765,19 @@ impl View<'_> {
 
             let text = match button {
                 ToolbarButton::Tool(AnnotationTool::Rect) => self.lang.tool_rect(),
+                ToolbarButton::Tool(AnnotationTool::Ellipse) => self.lang.tool_ellipse(),
                 ToolbarButton::Tool(AnnotationTool::Arrow) => self.lang.tool_arrow(),
                 ToolbarButton::Tool(AnnotationTool::Brush) => self.lang.tool_brush(),
+                ToolbarButton::Tool(AnnotationTool::Highlighter) => self.lang.tool_highlighter(),
+                ToolbarButton::Tool(AnnotationTool::Step) => self.lang.tool_step(),
                 ToolbarButton::Tool(AnnotationTool::Mosaic) => self.lang.tool_mosaic(),
                 ToolbarButton::Tool(AnnotationTool::Text) => self.lang.tool_text(),
                 ToolbarButton::Undo => self.lang.undo(),
                 ToolbarButton::Redo => self.lang.redo(),
+                ToolbarButton::Ocr => self.lang.ocr(),
                 ToolbarButton::Pin => self.lang.pin(),
                 ToolbarButton::Record => self.lang.record(),
+                ToolbarButton::Tutorial => self.lang.tutorial(),
                 ToolbarButton::Long => self.lang.long_capture(),
                 ToolbarButton::Copy => self.lang.copy(),
                 ToolbarButton::Save => self.lang.save(),
@@ -675,6 +789,10 @@ impl View<'_> {
                 CYAN
             } else if button == ToolbarButton::Record {
                 color(0xFF5A5F, 1.0)
+            } else if button == ToolbarButton::Tutorial {
+                color(0xFFB340, 1.0)
+            } else if button == ToolbarButton::Ocr {
+                color(0x6EE7B7, 1.0)
             } else if button == ToolbarButton::Long {
                 color(0x4DD0FF, 1.0)
             } else {
@@ -725,7 +843,7 @@ impl View<'_> {
         }
     }
 
-    fn draw_loupe(&self, views: &[Self], cursor: Point) {
+    fn draw_loupe(&self, views: &[Self], cursor: Point, copied_hex: Option<&str>) {
         let s = self.scale;
         let zoom_px = (12.0 * s).round();
         let size = 11.0 * zoom_px;
@@ -788,12 +906,13 @@ impl View<'_> {
         let bgra = &self.pixels[offset..offset + 4];
         let strip = edges(x, y + size, x + size, y + size + info);
         self.fill(strip, PANEL);
-        self.text(
-            &format!("({}, {}) #{:02X}{:02X}{:02X}", cursor.0, cursor.1, bgra[2], bgra[1], bgra[0]),
-            strip,
-            &self.loupe_label,
-            WHITE,
-        );
+        let hex = format!("#{:02X}{:02X}{:02X}", bgra[2], bgra[1], bgra[0]);
+        let footer = if copied_hex == Some(hex.as_str()) {
+            format!("{hex} {}", self.lang.color_copied())
+        } else {
+            format!("({}, {}) {hex} [C]", cursor.0, cursor.1)
+        };
+        self.text(&footer, strip, &self.loupe_label, WHITE);
     }
 
     fn local(&self, rect: Rect) -> D2D_RECT_F {
@@ -913,18 +1032,28 @@ pub(super) fn bake_annotations(
         if capture_core::apply_annotation(image, region, annotation)? {
             continue;
         }
-        if let Annotation::Text { origin, text, color, font_size } = annotation {
-            if text.is_empty() {
-                continue;
+        match annotation {
+            Annotation::Text { origin, text, color, font_size } if !text.is_empty() => {
+                let renderer = match text_renderer.as_mut() {
+                    Some(r) => r,
+                    None => {
+                        text_renderer = Some(OffscreenTextRenderer::new(image.width, image.height)?);
+                        text_renderer.as_mut().unwrap()
+                    }
+                };
+                renderer.blend_text(image, region, *origin, text, *color, *font_size)?;
             }
-            let renderer = match text_renderer.as_mut() {
-                Some(r) => r,
-                None => {
-                    text_renderer = Some(OffscreenTextRenderer::new(image.width, image.height)?);
-                    text_renderer.as_mut().unwrap()
-                }
-            };
-            renderer.blend_text(image, region, *origin, text, *color, *font_size)?;
+            Annotation::Step { center, number, color, radius } => {
+                let renderer = match text_renderer.as_mut() {
+                    Some(r) => r,
+                    None => {
+                        text_renderer = Some(OffscreenTextRenderer::new(image.width, image.height)?);
+                        text_renderer.as_mut().unwrap()
+                    }
+                };
+                renderer.blend_step(image, region, *center, *number, *color, *radius)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1028,34 +1157,79 @@ impl OffscreenTextRenderer {
             );
             self.context.EndDraw(None, None)?;
 
-            self.staging.CopyFromBitmap(None, &self.target, None)?;
-            let mapped = self.staging.Map(D2D1_MAP_OPTIONS_READ)?;
-            let src_pitch = mapped.pitch as usize;
-            let src_base = mapped.bits;
-            for row in 0..self.height as usize {
-                let src_row = std::slice::from_raw_parts(src_base.add(row * src_pitch), self.width as usize * 4);
-                let dst_row = &mut image.pixels[row * image.stride..row * image.stride + self.width as usize * 4];
-                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                    let a = u32::from(src[3]);
-                    if a == 0 {
-                        continue;
-                    }
-                    if a == 255 {
-                        dst[0] = src[2];
-                        dst[1] = src[1];
-                        dst[2] = src[0];
-                        dst[3] = 255;
-                    } else {
-                        let inv = 255 - a;
-                        dst[0] = (u32::from(src[2]) + (u32::from(dst[0]) * inv + 127) / 255).min(255) as u8;
-                        dst[1] = (u32::from(src[1]) + (u32::from(dst[1]) * inv + 127) / 255).min(255) as u8;
-                        dst[2] = (u32::from(src[0]) + (u32::from(dst[2]) * inv + 127) / 255).min(255) as u8;
-                        dst[3] = 255;
-                    }
+            self.readback_alpha_blend(image)
+        }
+    }
+
+    fn blend_step(
+        &self,
+        image: &mut CapturedImage,
+        region: Rect,
+        center: Point,
+        number: u32,
+        step_color: Color,
+        radius: u32,
+    ) -> Result<(), OverlayError> {
+        let cx = (i64::from(center.0) - i64::from(region.x)) as f32;
+        let cy = (i64::from(center.1) - i64::from(region.y)) as f32;
+        let r = radius.max(10) as f32;
+        let lang = Lang::detect();
+        let num_wide = number.to_string().encode_utf16().collect::<Vec<_>>();
+        unsafe {
+            let fmt = bold_text_format(&self.write, (r * 1.15).max(12.0), lang)?;
+            self.context.BeginDraw();
+            self.context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let ellipse = D2D1_ELLIPSE {
+                point: pt(cx, cy),
+                radiusX: r,
+                radiusY: r,
+            };
+            self.brush.SetColor(&to_d2d_color(step_color));
+            self.context.FillEllipse(&ellipse, &self.brush);
+            self.brush.SetColor(&WHITE);
+            self.context.DrawEllipse(&ellipse, &self.brush, 2.0, None);
+            let box_rect = edges(cx - r * 1.4, cy - r, cx + r * 1.4, cy + r);
+            self.context.DrawText(
+                &num_wide,
+                &fmt,
+                &box_rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.context.EndDraw(None, None)?;
+            self.readback_alpha_blend(image)
+        }
+    }
+
+    unsafe fn readback_alpha_blend(&self, image: &mut CapturedImage) -> Result<(), OverlayError> {
+        self.staging.CopyFromBitmap(None, &self.target, None)?;
+        let mapped = self.staging.Map(D2D1_MAP_OPTIONS_READ)?;
+        let src_pitch = mapped.pitch as usize;
+        let src_base = mapped.bits;
+        for row in 0..self.height as usize {
+            let src_row = std::slice::from_raw_parts(src_base.add(row * src_pitch), self.width as usize * 4);
+            let dst_row = &mut image.pixels[row * image.stride..row * image.stride + self.width as usize * 4];
+            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let a = u32::from(src[3]);
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                } else {
+                    let inv = 255 - a;
+                    dst[0] = (u32::from(src[2]) + (u32::from(dst[0]) * inv + 127) / 255).min(255) as u8;
+                    dst[1] = (u32::from(src[1]) + (u32::from(dst[1]) * inv + 127) / 255).min(255) as u8;
+                    dst[2] = (u32::from(src[0]) + (u32::from(dst[2]) * inv + 127) / 255).min(255) as u8;
+                    dst[3] = 255;
                 }
             }
-            self.staging.Unmap()?;
         }
+        self.staging.Unmap()?;
         Ok(())
     }
 }
@@ -1131,5 +1305,19 @@ mod tests {
             .filter(|px| px[0] > 40)
             .count();
         assert!(lit > 20, "expected DirectWrite text to paint red glyph pixels, got {lit}");
+
+        let step = [Annotation::Step {
+            center: (90, 36),
+            number: 1,
+            color: Color::rgb(24, 160, 251),
+            radius: 14,
+        }];
+        bake_annotations(&mut image, region, &step).unwrap();
+        let blue_lit = image
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| px[2] > 100)
+            .count();
+        assert!(blue_lit > 100, "expected DirectWrite step badge to paint blue/white pixels, got {blue_lit}");
     }
 }

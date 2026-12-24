@@ -22,32 +22,118 @@ pub fn snap_lasso_bgra(
     origin: (i32, i32),
     lasso: &[(i32, i32)],
 ) -> Option<Rect> {
+    snap_lasso_candidates_bgra(bgra, width, height, stride, origin, lasso)
+        .into_iter()
+        .next()
+}
+
+/// Multi-cue computer-vision smart selection returning ranked candidate rectangles
+/// (from tightest object/card match to broader container/edge refinement):
+/// 1. **Perceptual Foreground/Background Segmentation + Morphological Closing** (GrabCut-lite)
+///    when the user encircles an irregular object, rounded pill, icon, avatar, or text block.
+/// 2. **Rounded-Corner-Aware Visual Card Grid Detection** (handles HiDPI `border-radius` up to 36px).
+/// 3. **Edge-Stopped Perceptual Seeded Flood-Fill** when the user slashes/scribbles across
+///    borderless or rounded UI blocks.
+/// 4. **1D Sobel Edge-Projection Refinement & Perimeter Gutter Fallback**.
+pub fn snap_lasso_candidates_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    origin: (i32, i32),
+    lasso: &[(i32, i32)],
+) -> Vec<Rect> {
     if lasso.is_empty() || width == 0 || height == 0 {
-        return None;
+        return Vec::new();
     }
     let image_bounds = Rect { x: origin.0, y: origin.1, width, height };
-    let aabb = points_bounds(lasso)?.intersect(image_bounds)?;
+    let Some(aabb) = points_bounds(lasso).and_then(|r| r.intersect(image_bounds)) else {
+        return Vec::new();
+    };
     if aabb.width < 4 || aabb.height < 4 {
-        return Some(aabb);
+        return vec![aabb];
     }
 
-    if let Some(cards_union) = detect_touched_cards_bgra(bgra, width, height, stride, origin, lasso, aabb) {
-        let img_area = u64::from(width) * u64::from(height);
-        let aabb_area = u64::from(aabb.width) * u64::from(aabb.height);
-        let card_area = u64::from(cards_union.width) * u64::from(cards_union.height);
-        let is_box_lasso = aabb.width >= 60 && aabb.height >= 60;
-        let exploded = card_area > img_area.saturating_mul(65) / 100
-            || (is_box_lasso && card_area > aabb_area.saturating_mul(3));
-        if !exploded && card_area >= aabb_area / 4 {
-            return Some(cards_union);
+    let img_area = u64::from(width) * u64::from(height);
+    let aabb_area = u64::from(aabb.width) * u64::from(aabb.height);
+    let encircling = is_encircling_lasso(lasso, aabb);
+    let mut out: Vec<Rect> = Vec::new();
+    let push_unique = |out: &mut Vec<Rect>, r: Rect| {
+        if let Some(clamped) = r.intersect(image_bounds) {
+            if !clamped.is_empty() && !out.iter().any(|e| nearly_same(*e, clamped)) {
+                out.push(clamped);
+            }
+        }
+    };
+
+    // Cue 1: Rounded-corner-aware bordered card detection (works for both encircling & slash).
+    let card_match = detect_touched_cards_bgra(bgra, width, height, stride, origin, lasso, aabb)
+        .filter(|cards_union| {
+            let card_area = u64::from(cards_union.width) * u64::from(cards_union.height);
+            let is_box_lasso = aabb.width >= 60 && aabb.height >= 60;
+            let exploded = card_area > img_area.saturating_mul(65) / 100
+                || (is_box_lasso && card_area > aabb_area.saturating_mul(3));
+            !exploded && card_area >= aabb_area / 5
+        });
+
+    // Cue 2: Perceptual FG/BG segmentation (ideal when user circles around an object/bubble/icon).
+    let fg_seg = if encircling {
+        segment_enclosed_foreground_bgra(bgra, width, height, stride, origin, lasso, aabb)
+    } else {
+        None
+    };
+
+    // Cue 3: Edge-stopped perceptual flood-fill from stroke seeds (ideal for slashing through pills/cards).
+    let flood = if !encircling {
+        region_grow_scribble_bgra(bgra, width, height, stride, origin, lasso, aabb)
+    } else {
+        None
+    };
+
+    // Rank cues depending on gesture intent:
+    // - If user circled around something, tight FG segmentation (snapped to clean local edges)
+    //   beats an oversized outer card, unless a bordered card tightly matches inside the loop.
+    if encircling {
+        match (card_match, fg_seg) {
+            (Some(card), Some(fg)) => {
+                let card_area = u64::from(card.width) * u64::from(card.height);
+                // If card is neatly inside or close to the lasso, prefer crisp card bounds first.
+                if card_area <= aabb_area.saturating_mul(24) / 10 {
+                    push_unique(&mut out, card);
+                    push_unique(&mut out, fg);
+                } else {
+                    push_unique(&mut out, fg);
+                    push_unique(&mut out, card);
+                }
+            }
+            (Some(card), None) => push_unique(&mut out, card),
+            (None, Some(fg)) => push_unique(&mut out, fg),
+            (None, None) => {}
+        }
+    } else {
+        if let Some(card) = card_match {
+            push_unique(&mut out, card);
+        }
+        if let Some(grown) = flood {
+            push_unique(&mut out, grown);
+        }
+        if let Some(fg) = segment_enclosed_foreground_bgra(bgra, width, height, stride, origin, lasso, aabb) {
+            push_unique(&mut out, fg);
         }
     }
 
+    // Cue 4: 1D Sobel edge-projection refinement around the lasso AABB.
     if let Some(refined) = refine_rect_edges_bgra(bgra, width, height, stride, origin, aabb, 32) {
-        return Some(refined);
+        push_unique(&mut out, refined);
     }
 
-    fallback_perimeter_snap(bgra, stride, image_bounds, origin, aabb)
+    if out.is_empty() {
+        if let Some(fb) = fallback_perimeter_snap(bgra, stride, image_bounds, origin, aabb) {
+            push_unique(&mut out, fb);
+        }
+    }
+
+    out
 }
 
 /// Snaps a vertical edge (`target_x`) to the strongest sharp vertical contrast
@@ -575,12 +661,12 @@ fn find_enclosing_card(px: i32, py: i32, h_segs: &[HSeg], v_segs: &[VSeg]) -> Op
             if width < MIN_EDGE_LEN {
                 continue;
             }
-            let x_tol = 14.min(width / 4);
+            let x_tol = 22.min(width / 4);
             for t in &tops {
                 if t.x0 > l.x + x_tol || t.x1 < r.x - x_tol {
                     continue;
                 }
-                if coverage_ratio(t.x0, t.x1, l.x, r.x) < 0.65 {
+                if coverage_ratio(t.x0, t.x1, l.x, r.x) < 0.58 {
                     continue;
                 }
                 for b in &bottoms {
@@ -592,7 +678,7 @@ fn find_enclosing_card(px: i32, py: i32, h_segs: &[HSeg], v_segs: &[VSeg]) -> Op
                     if best.is_some_and(|(best_area, _)| area >= best_area) {
                         continue;
                     }
-                    let y_tol = 14.min(height / 4);
+                    let y_tol = 18.min(height / 5);
                     if b.x0 > l.x + x_tol || b.x1 < r.x - x_tol {
                         continue;
                     }
@@ -602,13 +688,13 @@ fn find_enclosing_card(px: i32, py: i32, h_segs: &[HSeg], v_segs: &[VSeg]) -> Op
                     if r.y0 > t.y + y_tol || r.y1 < b.y - y_tol {
                         continue;
                     }
-                    if coverage_ratio(b.x0, b.x1, l.x, r.x) < 0.65 {
+                    if coverage_ratio(b.x0, b.x1, l.x, r.x) < 0.58 {
                         continue;
                     }
-                    if coverage_ratio(l.y0, l.y1, t.y, b.y) < 0.65 {
+                    if coverage_ratio(l.y0, l.y1, t.y, b.y) < 0.58 {
                         continue;
                     }
-                    if coverage_ratio(r.y0, r.y1, t.y, b.y) < 0.65 {
+                    if coverage_ratio(r.y0, r.y1, t.y, b.y) < 0.58 {
                         continue;
                     }
                     best = Some((
@@ -633,6 +719,451 @@ fn nearly_same(a: Rect, b: Rect) -> bool {
         && a.y.abs_diff(b.y) <= 5
         && a.right().abs_diff(b.right()) <= 5
         && a.bottom().abs_diff(b.bottom()) <= 5
+}
+
+/// Human-perceptual Redmean squared RGB distance (`0 .. ~585_000`), roughly
+/// monotonic with CIE ΔE while requiring zero floating-point math.
+#[inline]
+fn perceptual_dist_sq(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let r_mean = (i32::from(a[2]) + i32::from(b[2])) / 2;
+    let db = i32::from(a[0]) - i32::from(b[0]);
+    let dg = i32::from(a[1]) - i32::from(b[1]);
+    let dr = i32::from(a[2]) - i32::from(b[2]);
+    let wr = 512 + r_mean;
+    let wg = 1024;
+    let wb = 767 - r_mean;
+    (((wr * dr * dr) + (wg * dg * dg) + (wb * db * db)) >> 8).max(0) as u32
+}
+
+#[inline]
+fn pixel_bgr(bgra: &[u8], stride: usize, x: usize, y: usize) -> [u8; 3] {
+    let off = y * stride + x * 4;
+    [bgra[off], bgra[off + 1], bgra[off + 2]]
+}
+
+fn is_encircling_lasso(lasso: &[(i32, i32)], aabb: Rect) -> bool {
+    if lasso.len() < 6 || aabb.width < 24 || aabb.height < 24 {
+        return false;
+    }
+    let first = lasso[0];
+    let last = *lasso.last().unwrap();
+    let close_dist = ((first.0 - last.0) as f32).hypot((first.1 - last.1) as f32);
+    let diag = (aabb.width as f32).hypot(aabb.height as f32).max(1.0);
+    if close_dist <= diag * 0.45 {
+        return true;
+    }
+    // Also treat U-shaped / 4-quadrant loops around a center as encircling.
+    let cx = aabb.x + (aabb.width / 2) as i32;
+    let cy = aabb.y + (aabb.height / 2) as i32;
+    let mut quad_mask = 0u8;
+    for &(x, y) in lasso {
+        let q = ((x >= cx) as u8) | (((y >= cy) as u8) << 1);
+        quad_mask |= 1 << q;
+    }
+    quad_mask == 0b1111
+}
+
+/// GrabCut-inspired perceptual Foreground/Background segmentation inside an
+/// encircling lasso:
+/// 1. Builds up to 4 dominant background color clusters from the lasso perimeter.
+/// 2. Classifies interior pixels against the background palette + local edges.
+/// 3. Applies morphological closing (dilate + erode) to merge letters, icons,
+///    and rounded cards into coherent blobs, strips tiny specks, and returns
+///    the tight foreground bounding box (gently snapped to nearby crisp lines).
+fn segment_enclosed_foreground_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    origin: (i32, i32),
+    lasso: &[(i32, i32)],
+    aabb: Rect,
+) -> Option<Rect> {
+    let image_bounds = Rect { x: origin.0, y: origin.1, width, height };
+    let aabb = aabb.intersect(image_bounds)?;
+    if aabb.width < 16 || aabb.height < 16 {
+        return None;
+    }
+
+    // 1. Sample background colors along the stroke & AABB perimeter.
+    let mut bg_samples: Vec<[u8; 3]> = Vec::with_capacity(256);
+    for &(wx, wy) in sample_stroke(lasso, 6).iter() {
+        let lx = wx - origin.0;
+        let ly = wy - origin.1;
+        if lx >= 0 && ly >= 0 && (lx as u32) < width && (ly as u32) < height {
+            bg_samples.push(pixel_bgr(bgra, stride, lx as usize, ly as usize));
+        }
+    }
+    if bg_samples.len() < 8 {
+        return None;
+    }
+    let palette = dominant_color_clusters(&bg_samples, 4);
+    if palette.is_empty() {
+        return None;
+    }
+
+    // Downsample grid step (1px for normal regions, 2px..4px for huge 4K regions) so runtime < 5ms.
+    let max_dim = aabb.width.max(aabb.height);
+    let step = if max_dim > 1200 { 4 } else if max_dim > 480 { 2 } else { 1 } as usize;
+    let gw = (aabb.width as usize).div_ceil(step);
+    let gh = (aabb.height as usize).div_ceil(step);
+    if gw < 6 || gh < 6 {
+        return None;
+    }
+
+    let ax0 = (i64::from(aabb.x) - i64::from(origin.0)) as usize;
+    let ay0 = (i64::from(aabb.y) - i64::from(origin.1)) as usize;
+
+    // 2. Build raw foreground mask inside the lasso polygon (or inner 92% of AABB).
+    let poly: Vec<(i32, i32)> = sample_stroke(lasso, (step * 4).max(4) as i32);
+    let mut mask = vec![0u8; gw * gh];
+    // Perceptual threshold (~18 RGB units squared in Redmean space ≈ 3 * 18^2 = 972).
+    const FG_DIST_SQ: u32 = 950;
+
+    for gy in 0..gh {
+        let py = (ay0 + gy * step).min(height as usize - 1);
+        let wy = origin.1 + py as i32;
+        for gx in 0..gw {
+            let px = (ax0 + gx * step).min(width as usize - 1);
+            let wx = origin.0 + px as i32;
+            if !point_inside_polygon((wx, wy), &poly) {
+                continue;
+            }
+            let c = pixel_bgr(bgra, stride, px, py);
+            let min_bg_d = palette
+                .iter()
+                .map(|&bg| perceptual_dist_sq(c, bg))
+                .min()
+                .unwrap_or(0);
+            if min_bg_d >= FG_DIST_SQ {
+                mask[gy * gw + gx] = 1;
+            }
+        }
+    }
+
+    // 3. Morphological closing (radius 2 grid cells) to bridge text characters & icon parts,
+    // followed by 1-cell opening to drop single-pixel noise specks.
+    let closed = morph_erode(&morph_dilate(&mask, gw, gh, 2), gw, gh, 2);
+    let cleaned = morph_dilate(&morph_erode(&closed, gw, gh, 1), gw, gh, 1);
+
+    // 4. Keep connected components that aren't tiny specks and compute tight foreground box.
+    let fg_bbox = connected_components_tight_box(&cleaned, gw, gh)?;
+    let (gx0, gy0, gx1, gy1) = fg_bbox;
+
+    let raw_left = aabb.x + (gx0 * step) as i32;
+    let raw_top = aabb.y + (gy0 * step) as i32;
+    let raw_right = (aabb.x + ((gx1 + 1) * step) as i32).min(aabb.right() as i32);
+    let raw_bottom = (aabb.y + ((gy1 + 1) * step) as i32).min(aabb.bottom() as i32);
+    if raw_right <= raw_left + 6 || raw_bottom <= raw_top + 6 {
+        return None;
+    }
+    let aabb_area = u64::from(aabb.width) * u64::from(aabb.height);
+    let tight = Rect::from_points((raw_left, raw_top), (raw_right, raw_bottom));
+    let tight_area = u64::from(tight.width) * u64::from(tight.height);
+    if tight_area < aabb_area / 25 || tight_area > aabb_area.saturating_mul(98) / 100 {
+        return None;
+    }
+
+    // Snap any side within ±10px of a sharp border line (e.g. rounded card straight sides),
+    // otherwise preserve the exact tight foreground boundary!
+    let snap_r = (10 * step).min(16) as i32;
+    let sl = snap_edge_x_bgra(bgra, width, height, stride, origin, tight.x, tight.y, tight.bottom() as i32 - 1, snap_r)
+        .unwrap_or(tight.x);
+    let sr = snap_edge_x_bgra(bgra, width, height, stride, origin, tight.right() as i32, tight.y, tight.bottom() as i32 - 1, snap_r)
+        .unwrap_or(tight.right() as i32);
+    let st = snap_edge_y_bgra(bgra, width, height, stride, origin, tight.y, tight.x, tight.right() as i32 - 1, snap_r)
+        .unwrap_or(tight.y);
+    let sb = snap_edge_y_bgra(bgra, width, height, stride, origin, tight.bottom() as i32, tight.x, tight.right() as i32 - 1, snap_r)
+        .unwrap_or(tight.bottom() as i32);
+
+    if sr > sl + 6 && sb > st + 6 {
+        Rect::from_points((sl, st), (sr, sb)).intersect(image_bounds)
+    } else {
+        tight.intersect(image_bounds)
+    }
+}
+
+/// Edge-stopped perceptual flood-fill from points along a scribble/slash stroke,
+/// naturally capturing rounded-corner pills, buttons, chat bubbles, and cards.
+fn region_grow_scribble_bgra(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    origin: (i32, i32),
+    lasso: &[(i32, i32)],
+    aabb: Rect,
+) -> Option<Rect> {
+    let image_bounds = Rect { x: origin.0, y: origin.1, width, height };
+    let pad = 220i32;
+    let roi = Rect::from_points(
+        (aabb.x.saturating_sub(pad), aabb.y.saturating_sub(pad)),
+        (
+            (aabb.right() + i64::from(pad)).min(i64::from(i32::MAX)) as i32,
+            (aabb.bottom() + i64::from(pad)).min(i64::from(i32::MAX)) as i32,
+        ),
+    )
+    .intersect(image_bounds)?;
+
+    let step = if roi.width.max(roi.height) > 700 { 2 } else { 1 } as usize;
+    let gw = (roi.width as usize) / step;
+    let gh = (roi.height as usize) / step;
+    if gw < 8 || gh < 8 {
+        return None;
+    }
+
+    let rx0 = (i64::from(roi.x) - i64::from(origin.0)) as usize;
+    let ry0 = (i64::from(roi.y) - i64::from(origin.1)) as usize;
+
+    let mut visited = vec![0u8; gw * gh];
+    let mut queue = std::collections::VecDeque::new();
+    let mut min_gx = gw;
+    let mut max_gx = 0usize;
+    let mut min_gy = gh;
+    let mut max_gy = 0usize;
+    let mut flooded_cells = 0usize;
+
+    let seeds = sample_stroke(lasso, 12);
+    for (sx, sy) in seeds {
+        if sx < roi.x || sy < roi.y {
+            continue;
+        }
+        let gx = ((sx - roi.x) as usize) / step;
+        let gy = ((sy - roi.y) as usize) / step;
+        if gx >= gw || gy >= gh || visited[gy * gw + gx] != 0 {
+            continue;
+        }
+        let seed_color = pixel_bgr(bgra, stride, rx0 + gx * step, ry0 + gy * step);
+        visited[gy * gw + gx] = 1;
+        queue.push_back((gx, gy, seed_color));
+
+        let mut region_cells = Vec::new();
+        while let Some((cx, cy, sc)) = queue.pop_front() {
+            region_cells.push((cx, cy));
+            if region_cells.len() > (gw * gh * 60) / 100 {
+                // Seed landed on the outer page background and leaked everywhere; discard this seed!
+                region_cells.clear();
+                queue.clear();
+                break;
+            }
+            let curr_c = pixel_bgr(bgra, stride, rx0 + cx * step, ry0 + cy * step);
+            for (nx, ny) in [
+                (cx.wrapping_sub(1), cy),
+                (cx + 1, cy),
+                (cx, cy.wrapping_sub(1)),
+                (cx, cy + 1),
+            ] {
+                if nx >= gw || ny >= gh || visited[ny * gw + nx] != 0 {
+                    continue;
+                }
+                let next_c = pixel_bgr(bgra, stride, rx0 + nx * step, ry0 + ny * step);
+                // Stop at sharp neighbor edge OR excessive color drift from seed.
+                if perceptual_dist_sq(curr_c, next_c) <= 750
+                    && perceptual_dist_sq(sc, next_c) <= 3200
+                {
+                    visited[ny * gw + nx] = 1;
+                    queue.push_back((nx, ny, sc));
+                }
+            }
+        }
+
+        if region_cells.len() >= 16 {
+            for (cx, cy) in region_cells {
+                min_gx = min_gx.min(cx);
+                max_gx = max_gx.max(cx);
+                min_gy = min_gy.min(cy);
+                max_gy = max_gy.max(cy);
+                flooded_cells += 1;
+            }
+        }
+    }
+
+    if flooded_cells < 16 || min_gx > max_gx || min_gy > max_gy {
+        return None;
+    }
+
+    let left = roi.x + (min_gx * step) as i32;
+    let top = roi.y + (min_gy * step) as i32;
+    let right = roi.x + ((max_gx + 1) * step) as i32;
+    let bottom = roi.y + ((max_gy + 1) * step) as i32;
+    let rect = Rect::from_points((left, top), (right, bottom)).intersect(image_bounds)?;
+    let img_area = u64::from(width) * u64::from(height);
+    if u64::from(rect.width) * u64::from(rect.height) > img_area.saturating_mul(60) / 100 {
+        return None;
+    }
+    Some(rect)
+}
+
+fn dominant_color_clusters(samples: &[[u8; 3]], max_k: usize) -> Vec<[u8; 3]> {
+    // Quantize BGR into 5-bit bins (32x32x32) and merge nearby dominant bins.
+    let mut counts = [(0u32, [0u64; 3], 0u16); 64];
+    let mut used = 0usize;
+    for &c in samples {
+        let key = (((c[0] >> 4) as u16) << 8) | (((c[1] >> 4) as u16) << 4) | ((c[2] >> 4) as u16);
+        if let Some(slot) = counts[..used].iter_mut().find(|s| s.2 == key) {
+            slot.0 += 1;
+            slot.1[0] += u64::from(c[0]);
+            slot.1[1] += u64::from(c[1]);
+            slot.1[2] += u64::from(c[2]);
+        } else if used < counts.len() {
+            counts[used] = (1, [u64::from(c[0]), u64::from(c[1]), u64::from(c[2])], key);
+            used += 1;
+        }
+    }
+    counts[..used].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut out: Vec<[u8; 3]> = Vec::with_capacity(max_k);
+    for &(cnt, sum, _) in &counts[..used] {
+        if cnt == 0 {
+            continue;
+        }
+        let avg = [
+            (sum[0] / u64::from(cnt)) as u8,
+            (sum[1] / u64::from(cnt)) as u8,
+            (sum[2] / u64::from(cnt)) as u8,
+        ];
+        if !out.iter().any(|&e| perceptual_dist_sq(e, avg) < 600) {
+            out.push(avg);
+            if out.len() >= max_k {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn point_inside_polygon((px, py): (i32, i32), poly: &[(i32, i32)]) -> bool {
+    if poly.len() < 3 {
+        return true;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let intersects = ((yi > py) != (yj > py))
+            && ((px as i64)
+                < (xj - xi) as i64 * (py - yi) as i64 / ((yj - yi) as i64).max(1).min(-1) // handled below
+            );
+        let _ = intersects;
+        if (yi > py) != (yj > py) {
+            let dy = (yj - yi) as f32;
+            let x_cross = xi as f32 + (xj - xi) as f32 * (py - yi) as f32 / dy;
+            if (px as f32) < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn morph_dilate(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut horiz = vec![0u8; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            if mask[row + x0..=row + x1].contains(&1) {
+                horiz[row + x] = 1;
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        for x in 0..w {
+            for ny in y0..=y1 {
+                if horiz[ny * w + x] != 0 {
+                    out[y * w + x] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn morph_erode(mask: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut horiz = vec![0u8; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if x < r || x + r >= w {
+                continue;
+            }
+            if mask[row + x - r..=row + x + r].iter().all(|&v| v != 0) {
+                horiz[row + x] = 1;
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h];
+    for y in r..h.saturating_sub(r) {
+        for x in 0..w {
+            let mut all = true;
+            for ny in (y - r)..=(y + r) {
+                if horiz[ny * w + x] == 0 {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                out[y * w + x] = 1;
+            }
+        }
+    }
+    out
+}
+
+fn connected_components_tight_box(mask: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut seen = vec![0u8; w * h];
+    let mut stack = Vec::new();
+    let min_cells = ((w * h) / 200).max(4);
+    let mut found = false;
+    let (mut bx0, mut by0, mut bx1, mut by1) = (w, h, 0usize, 0usize);
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if mask[idx] == 0 || seen[idx] != 0 {
+                continue;
+            }
+            seen[idx] = 1;
+            stack.push((x, y));
+            let mut count = 0usize;
+            let (mut cx0, mut cy0, mut cx1, mut cy1) = (x, y, x, y);
+            while let Some((px, py)) = stack.pop() {
+                count += 1;
+                cx0 = cx0.min(px);
+                cy0 = cy0.min(py);
+                cx1 = cx1.max(px);
+                cy1 = cy1.max(py);
+                for (nx, ny) in [
+                    (px.wrapping_sub(1), py),
+                    (px + 1, py),
+                    (px, py.wrapping_sub(1)),
+                    (px, py + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let nidx = ny * w + nx;
+                        if mask[nidx] != 0 && seen[nidx] == 0 {
+                            seen[nidx] = 1;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            if count >= min_cells {
+                found = true;
+                bx0 = bx0.min(cx0);
+                by0 = by0.min(cy0);
+                bx1 = bx1.max(cx1);
+                by1 = by1.max(cy1);
+            }
+        }
+    }
+    found.then_some((bx0, by0, bx1, by1))
 }
 
 fn strictly_contains(outer: Rect, inner: Rect) -> bool {
@@ -1032,5 +1563,50 @@ mod tests {
         assert!((refined.y - 60).abs() <= 1);
         assert!((refined.right() - 280).abs() <= 1);
         assert!((refined.bottom() - 220).abs() <= 1);
+    }
+
+    #[test]
+    fn segments_rounded_pill_and_irregular_cluster_via_encircling_and_scribble() {
+        let (w, h) = (420u32, 300u32);
+        let stride = (w as usize) * 4;
+        // Soft light-gray webpage background
+        let mut bgra = vec![238u8; stride * h as usize];
+
+        // Draw a rounded pill / chat bubble (x=110..310, y=90..190, corner radius=28px!)
+        for y in 90..190i32 {
+            for x in 110..310i32 {
+                let cx = x.clamp(110 + 28, 310 - 28);
+                let cy = y.clamp(90 + 28, 190 - 28);
+                let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if d2 <= 28 * 28 {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    bgra[off..off + 4].copy_from_slice(&[245, 135, 45, 255]);
+                }
+            }
+        }
+
+        // 1. Loose circle drawn generously outside the rounded chat bubble
+        let loop_lasso = vec![
+            (75, 65),
+            (210, 58),
+            (345, 70),
+            (350, 215),
+            (205, 225),
+            (72, 210),
+            (75, 65),
+        ];
+        let snapped = snap_lasso_bgra(&bgra, w, h, stride, (0, 0), &loop_lasso).unwrap();
+        assert!((snapped.x - 110).abs() <= 6, "left={}", snapped.x);
+        assert!((snapped.y - 90).abs() <= 6, "top={}", snapped.y);
+        assert!((snapped.right() - 310).abs() <= 6, "right={}", snapped.right());
+        assert!((snapped.bottom() - 190).abs() <= 6, "bottom={}", snapped.bottom());
+
+        // 2. Quick short slash right across the middle of the rounded pill
+        let slash = vec![(170, 125), (245, 155)];
+        let slashed = snap_lasso_bgra(&bgra, w, h, stride, (0, 0), &slash).unwrap();
+        assert!((slashed.x - 110).abs() <= 4, "slash left={}", slashed.x);
+        assert!((slashed.y - 90).abs() <= 4, "slash top={}", slashed.y);
+        assert!((slashed.right() - 310).abs() <= 4, "slash right={}", slashed.right());
+        assert!((slashed.bottom() - 190).abs() <= 4, "slash bottom={}", slashed.bottom());
     }
 }

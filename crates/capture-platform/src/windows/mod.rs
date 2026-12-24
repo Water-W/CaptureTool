@@ -4,6 +4,7 @@ mod dxgi;
 mod gdi;
 mod monitors;
 mod mp4;
+mod ocr;
 mod windows_enum;
 
 use std::collections::HashMap;
@@ -14,10 +15,11 @@ use capture_core::{CapturedImage, ColorSpace, PixelFormat, Rect};
 
 use crate::{CaptureBackendKind, Error, MonitorCapture, MonitorInfo, Result};
 
-pub(crate) use clipboard::{copy_file_to_clipboard, copy_image_to_clipboard};
+pub(crate) use clipboard::{copy_file_to_clipboard, copy_image_to_clipboard, copy_text_to_clipboard};
 pub(crate) use dpi::enable_high_dpi_awareness;
 pub(crate) use monitors::enumerate_monitors;
 pub(crate) use mp4::Mp4Encoder;
+pub(crate) use ocr::recognize_text;
 pub(crate) use windows_enum::enumerate_windows;
 
 pub(crate) struct Capturer {

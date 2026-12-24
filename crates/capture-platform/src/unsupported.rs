@@ -24,6 +24,14 @@ pub(crate) fn copy_file_to_clipboard(_: &Path) -> Result<()> {
     Err(Error::Unsupported("file clipboard"))
 }
 
+pub(crate) fn copy_text_to_clipboard(_: &str) -> Result<()> {
+    Err(Error::Unsupported("text clipboard"))
+}
+
+pub(crate) fn recognize_text(_: &CapturedImage) -> Result<String> {
+    Err(Error::Unsupported("native OCR"))
+}
+
 pub(crate) struct Capturer;
 
 impl Capturer {

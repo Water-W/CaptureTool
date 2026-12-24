@@ -44,12 +44,24 @@ impl Lang {
         match self { Self::Zh => "矩形", Self::En => "Rect" }
     }
 
+    pub const fn tool_ellipse(self) -> &'static str {
+        match self { Self::Zh => "椭圆", Self::En => "Oval" }
+    }
+
     pub const fn tool_arrow(self) -> &'static str {
         match self { Self::Zh => "箭头", Self::En => "Arrow" }
     }
 
     pub const fn tool_brush(self) -> &'static str {
         match self { Self::Zh => "画笔", Self::En => "Brush" }
+    }
+
+    pub const fn tool_highlighter(self) -> &'static str {
+        match self { Self::Zh => "荧光", Self::En => "Mark" }
+    }
+
+    pub const fn tool_step(self) -> &'static str {
+        match self { Self::Zh => "序号", Self::En => "Step" }
     }
 
     pub const fn tool_mosaic(self) -> &'static str {
@@ -72,8 +84,16 @@ impl Lang {
         match self { Self::Zh => "贴图", Self::En => "Pin" }
     }
 
+    pub const fn ocr(self) -> &'static str {
+        match self { Self::Zh => "识字", Self::En => "OCR" }
+    }
+
     pub const fn record(self) -> &'static str {
         match self { Self::Zh => "录屏", Self::En => "Rec" }
+    }
+
+    pub const fn tutorial(self) -> &'static str {
+        match self { Self::Zh => "教程", Self::En => "Guide" }
     }
 
     pub const fn long_capture(self) -> &'static str {
@@ -150,6 +170,29 @@ impl Lang {
             Self::Zh => "边缘吸附中",
             Self::En => "Edge Snap",
         }
+    }
+
+    pub const fn color_copied(self) -> &'static str {
+        match self {
+            Self::Zh => "已复制",
+            Self::En => "Copied",
+        }
+    }
+
+    pub const fn tut_comic(self) -> &'static str {
+        match self { Self::Zh => "连环画", Self::En => "Comic" }
+    }
+
+    pub const fn tut_video(self) -> &'static str {
+        match self { Self::Zh => "视频", Self::En => "Video" }
+    }
+
+    pub const fn tut_start(self) -> &'static str {
+        match self { Self::Zh => "开始", Self::En => "Start" }
+    }
+
+    pub const fn tut_finish(self) -> &'static str {
+        match self { Self::Zh => "生成", Self::En => "Finish" }
     }
 
     pub const fn pin_copy(self) -> &'static str {
